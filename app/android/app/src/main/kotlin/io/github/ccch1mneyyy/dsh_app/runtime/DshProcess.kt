@@ -1,0 +1,580 @@
+package io.github.ccch1mneyyy.dsh_app.runtime
+
+import android.content.Context
+import android.os.Process as AndroidProcess
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest
+import io.github.ccch1mneyyy.dsh_app.phone.background.RootProcess
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/**
+ * Runs `dsh web` **as a detached uid-0 process** — the root-based runtime of DSH Go.
+ *
+ * On a rooted device there is no PRoot and no middle layer. The engine is launched through
+ * `su -c` as a real root process that `setsid`-detaches into its own session and a private
+ * mount namespace (`unshare -m`), `chroot`s into the bundled Ubuntu rootfs and runs natively.
+ * See [RootEngineScript] for the launch, [RootEngineDaemon] for the probe/spawn/stop client.
+ *
+ * Because the engine is reparented to init and is not a child of the app, it survives the app
+ * being swiped from recents: in-flight tasks keep running. Reopening the app [probe]s the
+ * engine and re-attaches to the same pid/port/token instead of cold-booting. When the last
+ * task finishes the controller stops it (see RuntimeController idle-stop). The consequence for
+ * this class: it never owns a `Process`; it tails the engine's log file for the token and
+ * watches the pid for liveness.
+ *
+ * The [Listener] and the externally-referenced members ([killStrays], [reapStrays],
+ * [launchDiagnostics], [direct], [tawc], [awaitExit]) are kept so RuntimeController and the
+ * upgrade path compile unchanged; the proot/tawc/direct branches are gone.
+ */
+class DshProcess(
+    private val context: Context,
+    private val manifest: RuntimeManifest,
+    private val rootfs: File,
+    private val listener: Listener,
+) {
+    interface Listener {
+        /** Raw display line and a separate copy with streamed private-key bodies removed. */
+        fun onLog(line: String, stream: String, storageLine: String = line)
+        fun onReady(source: DshProcess, baseUrl: String, token: String)
+        fun onExit(source: DshProcess, code: Int, expected: Boolean)
+        /** Called under the process monitor: enqueue owner updates without waiting for its lock. */
+        fun onStartupFailure(source: DshProcess)
+        /** The start is busy turning PRoot's fake hard links into real files (true), or done (false). */
+        fun onTidying(active: Boolean) {}
+    }
+
+    @Volatile private var stopping = false
+    @Volatile private var expectedExit = false
+    @Volatile private var readyReported = false
+    private val startupSignal = CountDownLatch(1)
+    @Volatile private var waiter: Thread? = null
+    @Volatile private var stopper: Thread? = null
+
+    /** The detached engine's pid once a start or probe has resolved it; null until then. */
+    @Volatile private var enginePid: Int? = null
+
+    // Share captured identities across launcher replacement within this app process.
+    private val cleanupState by lazy {
+        RuntimeProcessOwnership.cleanupState(rootfs.canonicalPath, AndroidProcess.myUid())
+    }
+    private val cleanupKnown get() = cleanupState.known
+    var port: Int = DEFAULT_PORT
+        private set
+
+    @Volatile var startupError: String? = null
+        private set
+
+    @Volatile var startupTokenTimedOut: Boolean = false
+        private set
+
+    /** The launch command got the phone-control overlay (see [PhoneGuest.launchArg]). */
+    var phoneMounted: Boolean = false
+        private set
+
+    /** Fixed before spawn. The root runtime is the only method, so this always describes root. */
+    var direct: Boolean = false
+        private set
+
+    /** Always false: the root runtime does not use tawcroot. */
+    var tawc: Boolean = false
+        private set
+
+    @Volatile var tawcLaunchAttempted: Boolean = false
+        private set
+
+    val launchDiagnostics = LaunchDiagnostics()
+    val executionMode: String? get() = launchDiagnostics.currentMode(engineAlive())
+
+    /** Always null on the root runtime; kept for RuntimeController's status map. */
+    var directFallbackReason: String? = null
+        private set
+
+    internal val stateFiles by lazy { RootEngineScript.StateFiles(File(context.filesDir, "root-engine")) }
+    private val daemon by lazy {
+        RootEngineDaemon(
+            state = stateFiles,
+            probeFn = { p -> canConnect(p) },
+            readToken = { readTokenFile() },
+        )
+    }
+
+    /** One guarded exit report, whether the watcher or the stopper gets there first. */
+    private val exitReported = java.util.concurrent.atomic.AtomicBoolean(false)
+    private fun reportExit(code: Int) {
+        if (exitReported.compareAndSet(false, true)) listener.onExit(this, code, expectedExit)
+    }
+
+    /**
+     * [binds] are `host:guest` mounts (phone storage, etc.) layered into the rootfs chroot as
+     * real `mount --bind`; [safe] boots the rescue profile. proot/direct/tawc parameters are
+     * accepted for source compatibility with RuntimeController's call site but ignored: the
+     * root runtime is the only method.
+     */
+    fun start(guestEnv: Map<String, String>, binds: List<String> = emptyList(), safe: Boolean = false, phone: Boolean = false, directEngine: Boolean = false, directFailed: Boolean = false, searchOverlay: Boolean = false, authOverlay: Boolean = false, speechOverlay: Boolean = false, tawcEngine: Boolean = false, tawcFailed: Boolean = false, onLaunchMethod: ((Boolean) -> Unit)? = null) {
+        check(enginePid == null && waiter == null) { "already started" }
+        // Reap anything a previous run left of ours (uid-0 children keep our identities).
+        reapStrays(allowObservationGap = true).let { cleanup ->
+            check(!cleanup.ownedRemaining) { "runtime cleanup incomplete; stop the engine and retry" }
+        }
+        port = pickPort()
+        direct = false
+        tawc = false
+        launchDiagnostics.selected("root", null)
+
+        val overlayEnv = LinkedHashMap<String, String>(guestEnv)
+        overlayEnv["DSH_GO_RUNTIME_ROOT"] = rootfs.canonicalPath
+        // Overlays prepared by RuntimeController (phone / search / auth / speech) ride in the guest command.
+        val launch = RootEngineScript.plan(
+            rootfs = rootfs,
+            launchArgv = stageOverlays(safe, phone, searchOverlay, authOverlay, speechOverlay),
+            callerEnv = overlayEnv,
+            port = port,
+        ).let { base ->
+            // Storage and any extra `host:guest` binds from the caller become real mounts.
+            base.copy(binds = RootEngineScript.bindsFrom(binds))
+        }
+
+        val su = daemon.spawnArgv(launch, port)
+        listener.onLog("[dsh-app] launch method: root (uid 0, detached)${if (safe) " (safe recovery)" else ""}", "system")
+        listener.onLog("[dsh-app] launching root engine: su -c ${redactScript(su[2])}", "system")
+        if (stopping) {
+            listener.onExit(this, 0, true)
+            return
+        }
+        onLaunchMethod?.invoke(false)
+        val spawned = try {
+            RootProcess.startSu(su)
+        } catch (e: Exception) {
+            failStart("root engine launch failed: ${e.message ?: e.javaClass.simpleName}")
+            return
+        }
+        launchDiagnostics.spawned()
+        // The engine pid is written by the launcher; read it once the su child returns.
+        thread(name = "dsh-root-pid", isDaemon = true) {
+            // su runs the script and returns when the detached `&` job is started.
+            runCatching { spawned.waitFor() }
+            val pid = readPidFile()
+            if (pid != null) enginePid = pid
+        }
+        // Watch our launcher log for the token, then the port.
+        waiter = thread(name = "dsh-root-monitor", isDaemon = true) {
+            watchEngine()
+        }
+    }
+
+    /** Re-attach to an engine that is already running from an earlier app process. */
+    fun attach(existing: RootEngineDaemon.Attached) {
+        check(enginePid == null && waiter == null) { "already attached" }
+        enginePid = existing.pid
+        port = existing.port
+        direct = false
+        tawc = false
+        launchDiagnostics.selected("root", null)
+        launchDiagnostics.spawned()
+        startupSignal.countDown()
+        listener.onLog("[dsh-app] re-attached to running root engine (pid ${existing.pid}, port ${existing.port})", "system")
+        waiter = thread(name = "dsh-root-monitor", isDaemon = true) {
+            // probe() already confirmed the port is listening, so this is a genuine re-attach.
+            // The token is only needed for the UI's authenticated URL, never for liveness, so the
+            // order is: on-disk token, then the token line the engine already printed into its log
+            // (recoverable and re-cached), then a short wait for a file mid-flush, and finally the
+            // port alone. The old path re-tailed the log and called failStart on a miss, which
+            // SIGTERMed a perfectly healthy engine on reopen — that is gone.
+            val token = readTokenFile() ?: recoverTokenFromLog() ?: awaitToken(TOKEN_BACKING_READ_MS)
+            readyReported = true
+            startupSignal.countDown()
+            listener.onReady(this, "http://127.0.0.1:$port", token ?: "")
+            drainAndWatchForDeath()
+        }
+    }
+
+    /**
+     * Stages the overlay patches the RuntimeController wrote and returns the manifest guest
+     * command with the `{PORT}` placeholder left for [RootEngineScript.plan] to expand. Safe
+     * mode substitutes the profile; overlays never apply in safe mode (same rules as before).
+     */
+    private fun stageOverlays(safe: Boolean, phone: Boolean, search: Boolean, auth: Boolean, speech: Boolean): List<String> {
+        check(manifest.launchArgv.isNotEmpty()) { "runtime manifest has no launch.argv" }
+        val envAt = manifest.launchArgv.indexOf("/usr/bin/env")
+        // Root-shaped manifests start with `env -i` at index 0 (no proot prefix); accept >= 0.
+        check(envAt >= 0 && manifest.launchArgv.getOrNull(envAt + 1) == "-i") { "runtime manifest has no guest environment" }
+        // Guest argv is everything after the env block; rewrite the single `dsh web` arg.
+        var i = envAt + 2
+        while (i < manifest.launchArgv.size && manifest.launchArgv[i].contains('=')) i++
+        if (manifest.launchArgv.getOrNull(i) == "{GUEST_ENV}") i++
+        val head = manifest.launchArgv.take(i)
+        val guest = manifest.launchArgv.drop(i).toMutableList()
+        val last = guest.lastIndex
+        var cmd = guest[last]
+        SafeMode.profileArg(cmd, safe)?.let { cmd = it }
+        guest[last] = cmd
+        // Overlays: only those whose file is already in place (prepared by RuntimeController).
+        if (phone && !safe) PhoneGuest.launchArg(cmd)?.let { guest[last] = it; phoneMounted = true }
+        if (search && !safe && SessionSearchGuest.file(rootfs).isFile) SessionSearchGuest.launchArg(guest[last])?.let { guest[last] = it }
+        if (auth && !safe && AppAuthGuest.file(rootfs).isFile) AppAuthGuest.launchArg(guest[last])?.let { guest[last] = it }
+        if (speech && !safe && SpeechGuest.file(rootfs).isFile) SpeechGuest.launchArg(guest[last])?.let { guest[last] = it }
+        return head + guest
+    }
+
+    /** Tails the engine log for the token, confirms the port, then watches for the engine dying. */
+    private fun watchEngine() { watchForToken() }
+
+    private fun watchForToken() {
+        val log = stateFiles.log
+        // Token deadline: a stuck node emits nothing.
+        val deadline = System.currentTimeMillis() + TOKEN_TIMEOUT_MS
+        var offset = 0L
+        var token: String? = null
+        while (System.currentTimeMillis() < deadline && !stopping && !readyReported) {
+            offset = pumpNewLogLines(log, offset)
+            token = TOKEN_URL.findAll(runCatching { if (log.isFile) log.readText() else "" }.getOrDefault(""))
+                .lastOrNull()?.let { url -> TOKEN_PARAM.find(url)?.groupValues?.get(1) }
+            if (token != null) {
+                readyReported = true
+                startupSignal.countDown()
+                writeTokenFile(token)
+                break
+            }
+            Thread.sleep(200)
+        }
+        if (token == null) {
+            if (!stopping && enginePid != null) {
+                startupTokenTimedOut = true
+                failStart("no startup token received within ${TOKEN_TIMEOUT_MS / 1000}s")
+            }
+            return
+        }
+        confirmReadyAndWatch(token, offset)
+    }
+
+    /**
+     * Confirms the port accepts connections, reports ready once, then drains the log and watches
+     * for the engine dying. Returns true if the engine went ready and the watch ran.
+     */
+    private fun confirmReadyAndWatch(token: String, initialOffset: Long): Boolean {
+        val base = "http://127.0.0.1:$port"
+        val readyDeadline = System.currentTimeMillis() + 90_000
+        var delayMs = 20L
+        var offset = initialOffset
+        while (System.currentTimeMillis() < readyDeadline && !stopping) {
+            offset = pumpNewLogLines(stateFiles.log, offset)
+            if (canConnect(port)) {
+                readyReported = true
+                listener.onReady(this, base, token)
+                break
+            }
+            if (!engineAlive()) {
+                failStart("root engine exited before accepting connections on port $port")
+                return false
+            }
+            Thread.sleep(delayMs)
+            delayMs = when { delayMs < 50L -> 50L; delayMs < 100L -> 100L; else -> 250L }
+        }
+        if (!readyReported) {
+            if (!stopping) failStart("token seen but port $port never accepted connections")
+            return false
+        }
+        // Steady state: drain the log and watch for engine death. Death is the port no longer
+        // accepting connections (liveness by /proc is unreliable under hidepid).
+        var misses = 0
+        while (!stopping) {
+            offset = pumpNewLogLines(stateFiles.log, offset)
+            if (canConnect(port)) {
+                misses = 0
+            } else if (++misses >= 6) { // ~3s of consecutive refusals
+                reportExit(readExitCode() ?: 0)
+                return true
+            }
+            Thread.sleep(500)
+        }
+        return true
+    }
+
+    /**
+     * Recovers the token from the token URL the engine already printed into its log. Re-caches it
+     * to disk so later re-attaches read it directly. Returns null when the log has no token line
+     * (e.g. it was truncated); never calls [failStart].
+     */
+    private fun recoverTokenFromLog(): String? {
+        val token = TOKEN_URL.findAll(runCatching { if (stateFiles.log.isFile) stateFiles.log.readText() else "" }
+            .getOrDefault(""))
+            .lastOrNull()?.let { url -> TOKEN_PARAM.find(url)?.groupValues?.get(1) }
+            ?: return null
+        writeTokenFile(token)
+        return token
+    }
+
+    /**
+     * Polls for the token file to appear (a re-attached engine may still be flushing it). Returns
+     * the token if it lands in time, otherwise null; never calls [failStart] — the port is what
+     * proves a re-attach, the token is only needed for the UI's authenticated URL.
+     */
+    private fun awaitToken(timeoutMs: Long): String? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline && !stopping) {
+            readTokenFile()?.let { return it }
+            Thread.sleep(100)
+        }
+        return readTokenFile()
+    }
+
+    /**
+     * Steady state for a re-attached engine: drain the log for display and report exit the moment
+     * the port stops accepting connections (the engine died). Liveness by /proc is unreliable under
+     * hidepid, so the loopback port is the authority — same rule as [confirmReadyAndWatch].
+     */
+    private fun drainAndWatchForDeath() {
+        var offset = 0L
+        var misses = 0
+        while (!stopping) {
+            offset = pumpNewLogLines(stateFiles.log, offset)
+            if (canConnect(port)) {
+                misses = 0
+            } else if (++misses >= 6) { // ~3s of consecutive refusals
+                reportExit(readExitCode() ?: 0)
+                return
+            }
+            Thread.sleep(500)
+        }
+    }
+
+    /** Streams new bytes of the engine log as display lines; returns the new byte offset. */
+    private fun pumpNewLogLines(log: File, from: Long): Long {
+        if (!log.isFile) return from
+        val redactor = LogRedactor()
+        return try {
+            val length = log.length()
+            if (length <= from) return if (length < from) 0L else from
+            java.io.RandomAccessFile(log, "r").use { raf ->
+                raf.seek(from)
+                val buf = ByteArray((length - from).toInt().coerceAtMost(1 shl 20))
+                val read = raf.read(buf)
+                if (read <= 0) return from
+                tempLineBuffer.append(String(buf, 0, read, Charsets.UTF_8))
+                var nl = tempLineBuffer.indexOf('\n')
+                while (nl >= 0) {
+                    val line = tempLineBuffer.substring(0, nl)
+                    tempLineBuffer.delete(0, nl + 1)
+                    if (line.isNotEmpty()) listener.onLog(line, "stdout", redactor.line(line))
+                    nl = tempLineBuffer.indexOf('\n')
+                }
+                from + read
+            }
+        } catch (_: Exception) {
+            from
+        }
+    }
+
+    private val tempLineBuffer = StringBuilder()
+
+    private fun readPidFile(): Int? = try {
+        stateFiles.pid.takeIf { it.isFile }?.readText()?.trim()?.toIntOrNull()
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun readTokenFile(): String? = try {
+        stateFiles.token.takeIf { it.isFile }?.readText()?.trim()?.ifEmpty { null }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun writeTokenFile(token: String) {
+        runCatching {
+            stateFiles.token.writeText(token)
+            stateFiles.token.setReadable(true, false)
+        }
+    }
+
+    private fun readExitCode(): Int? = try {
+        File(stateFiles.dir, "root-engine.exit").takeIf { it.isFile }?.readText()?.trim()?.toIntOrNull()
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun engineAlive(): Boolean = enginePid?.let { engineProcessAlive(it) } ?: (waiter?.isAlive == true)
+
+    /** A root engine pid is alive if /proc/<pid> exists and (best effort) still ours. */
+    private fun engineProcessAlive(pid: Int): Boolean = try {
+        File("/proc/$pid").exists()
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Detects a live engine from a prior app process. Starts nothing. */
+    fun probe(): RootEngineDaemon.Attached? = daemon.probe()
+
+    /** Waits for the monitor to finish; zero waits until completion. */
+    fun awaitExit(millis: Long = 0): Boolean {
+        val ending = waiter ?: stopper
+        ending?.join(millis)
+        return ending?.isAlive != true
+    }
+
+    /** Preserve a startup failure through cleanup and the service's later STOP. */
+    @Synchronized fun failStart(message: String) {
+        if (stopping) {
+            stop(expected = false)
+            return
+        }
+        startupError = message
+        listener.onLog("[dsh-app] start failed: $message", "system")
+        listener.onStartupFailure(this)
+        stop(expected = false)
+    }
+
+    /** Stop the detached root engine: `su -c kill <pid>` with a deferred KILL, then clear state. */
+    @Synchronized fun stop(expected: Boolean = true) {
+        stopping = true
+        startupSignal.countDown()
+        if (expected) expectedExit = true
+        if (stopper != null) return
+        val pid = enginePid ?: readPidFile()
+        stopper = thread(name = "dsh-root-stop", isDaemon = true) {
+            try {
+                if (pid != null && engineProcessAlive(pid)) {
+                    runCatching { RootProcess.startSu(daemon.stopArgv(pid)).waitFor() }
+                    // Wait for the engine to actually exit before clearing state.
+                    val deadline = System.nanoTime() + 5_000_000_000L
+                    while (engineProcessAlive(pid) && System.nanoTime() < deadline) Thread.sleep(100)
+                }
+            } finally {
+                killStrays()
+                daemon.clearState()
+                runCatching { stateFiles.token.delete() }
+                // Make sure exactly one onExit fires even if the watcher had already ended.
+                reportExit(0)
+            }
+        }
+    }
+
+    /** Reads only this app's uid. Environment values are used for ownership, never logged. */
+    private val processReader = object : RuntimeProcessReader {
+        override fun pids(): List<Int> = (File("/proc").listFiles() ?: throw IOException("cannot enumerate /proc"))
+            .mapNotNull { it.name.toIntOrNull() }
+        override fun uid(pid: Int): Int? = try {
+            Os.stat("/proc/$pid").st_uid
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.ENOENT || error.errno == OsConstants.ESRCH) null else throw error
+        } catch (_: NoSuchFileException) { null }
+        private fun text(pid: Int, name: String): String = Files.readAllBytes(File("/proc/$pid/$name").toPath()).toString(Charsets.UTF_8)
+        override fun stat(pid: Int): String = text(pid, "stat")
+        override fun command(pid: Int): String = text(pid, "cmdline")
+        override fun environment(pid: Int): String = text(pid, "environ")
+        override fun cwd(pid: Int): String = Os.readlink("/proc/$pid/cwd")
+    }
+
+    private fun processSnapshot(known: Set<Int> = emptySet()): RuntimeProcessSnapshot =
+        RuntimeProcessOwnership.scan(processReader, AndroidProcess.myUid(), AndroidProcess.myPid(), known)
+
+    private fun remember(snapshot: RuntimeProcessSnapshot) {
+        snapshot.retired.forEach { cleanupKnown.remove(it) }
+        for (record in snapshot.records) {
+            if (cleanupKnown[record.pid]?.let { it != record.started } == true) cleanupKnown.remove(record.pid)
+        }
+    }
+
+    /** Reap a captured process tree before releasing ownership to another launch. */
+    @Synchronized fun killStrays(): Boolean = reapStrays().complete
+
+    internal data class CleanupResult(val complete: Boolean, val ownedRemaining: Boolean, val canPruneTemp: Boolean = false)
+
+    @Synchronized internal fun reapStrays(allowObservationGap: Boolean = false): CleanupResult = synchronized(cleanupState) {
+        reapStraysLocked(allowObservationGap)
+    }
+
+    private fun reapStraysLocked(allowObservationGap: Boolean): CleanupResult {
+        val myPid = AndroidProcess.myPid()
+        val roots = setOf(rootfs.absolutePath, rootfs.canonicalPath)
+        val deadline = System.nanoTime() + 2_000_000_000L
+        var first = true
+        while (true) {
+            val snapshot = processSnapshot(cleanupKnown.keys)
+            remember(snapshot)
+            val owned = RuntimeProcessOwnership.owned(snapshot.records, roots, myPid, cleanupKnown)
+            owned.forEach { cleanupKnown[it.pid] = it.started }
+            val ownedRemaining = owned.isNotEmpty() || cleanupKnown.isNotEmpty()
+            if (!ownedRemaining && snapshot.observed) {
+                return CleanupResult(true, false, canPruneTemp = false)
+            }
+            owned.forEach { signalOwned(it, if (first) OsConstants.SIGTERM else OsConstants.SIGKILL) }
+            first = false
+            if ((!ownedRemaining && allowObservationGap) || System.nanoTime() >= deadline) {
+                listener.onLog("[dsh-app] cleanup incomplete: ${owned.size} owned process(es) remain; " +
+                    "${snapshot.uncertain.size} process observation(s) unavailable" +
+                    if (snapshot.enumerationFailed) "; /proc enumeration unavailable" else "", "system")
+                return CleanupResult(false, ownedRemaining)
+            }
+            Thread.sleep(25)
+        }
+    }
+
+    private fun signalOwned(record: RuntimeProcessRecord, value: Int) = runCatching {
+        val current = RuntimeProcessOwnership.stat(File("/proc/${record.pid}/stat").readText())
+        if (current?.second == record.started && Os.stat("/proc/${record.pid}").st_uid == AndroidProcess.myUid()) {
+            Os.kill(record.pid, value)
+        }
+    }
+
+    private fun redact(arg: String): String {
+        val eq = arg.indexOf('=')
+        if (eq <= 0) return arg
+        val key = arg.substring(0, eq)
+        return if (SECRET_KEY.containsMatchIn(key)) "$key=***" else arg
+    }
+
+    /** A short, secret-free description of the root launch script for the runtime log. */
+    private fun redactScript(script: String): String {
+        val firstLines = script.lineSequence().take(3).joinToString(" ; ")
+        return if (firstLines.length > 240) firstLines.take(240) + "..." else firstLines
+    }
+
+    companion object {
+        const val DEFAULT_PORT = 3080
+        const val GUEST_ENV = "{GUEST_ENV}"
+        // Bootstrap budget (not a device measurement); token-to-port retains its own 90 seconds.
+        private const val TOKEN_TIMEOUT_MS = 180_000L
+        // How long a re-attach waits for the token file to be flushed before reporting ready without it.
+        private const val TOKEN_BACKING_READ_MS = 5_000L
+        private val TOKEN_URL = Regex("""https?://[^\s'"]*[?&#]token=[A-Za-z0-9._~%-]+""")
+        private val TOKEN_PARAM = Regex("""[?&#]token=([A-Za-z0-9._~%-]+)""")
+        private val SECRET_KEY = Regex("(?i)(key|token|secret|password)")
+
+        fun canConnect(port: Int): Boolean = try {
+            Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 500); true }
+        } catch (_: Exception) {
+            false
+        }
+
+        fun pickPort(): Int {
+            for (candidate in DEFAULT_PORT..DEFAULT_PORT + 20) {
+                try {
+                    ServerSocket(candidate, 1, InetAddress.getByName("127.0.0.1")).close()
+                    return candidate
+                } catch (_: Exception) {
+                }
+            }
+            return ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        }
+    }
+}
+
+/** One sync(2): finished copies and renames are on disk before anything depends on them. */
+internal fun syncFilesystems() {
+    val sync = ProcessBuilder("/system/bin/sync").redirectErrorStream(true).start()
+    sync.inputStream.use { it.readBytes() }
+    val code = sync.waitFor()
+    if (code != 0) throw IOException("sync exited with $code")
+}
