@@ -34,6 +34,19 @@ download_cached() (
 # `--retry 3` alone does not retry a mid-transfer connection drop. Resume in a loop with
 # --retry-all-errors --continue-at until the byte count matches, then verify the archive is
 # readable. Each mirror is tried in turn; a mirror that cannot finish hands off to the next.
+#
+# Validation must match the archive type: cmdline-tools is a .zip (tar cannot read zip, so
+# `tar -tf` on it always fails and discards a perfectly good 164 MB download), while the JDK and
+# Flutter tarballs are tar-based. A wrong validator here nukes a good file and returns failure.
+archive_readable() {
+  local file="$1"
+  [ -s "$file" ] || return 1
+  case "$file" in
+    *.zip) unzip -tqq "$file" >/dev/null 2>&1 ;;
+    *) tar -tf "$file" >/dev/null 2>&1 ;;
+  esac
+}
+
 fetch_resilient() {
   local destination="$1"; shift
   for url in "$@"; do
@@ -49,7 +62,7 @@ fetch_resilient() {
       log "  retry $attempt for $(basename "$url")"
       sleep $((attempt * 2))
     done
-    if [ -s "$destination" ] && tar -tf "$destination" >/dev/null 2>&1; then
+    if archive_readable "$destination"; then
       return 0
     fi
     log "  mirror failed; trying next"
@@ -64,10 +77,13 @@ install_jdk() {
   # TUNA index whose 184 MB tarball dropped on a flaky connection; a fixed release with the API's
   # 302 asset redirect (which lands on the GitHub release CDN) is far steadier on a hosted runner.
   local name="OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
+  # Lead with hosts that are stable from GitHub-hosted runners (Adoptium API asset redirect and
+  # the GitHub release CDN). The TUNA mirror is kept as a last-resort fallback; on a hosted runner
+  # it is the one that dropped mid-transfer and cost the first build.
   local urls=(
-    "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jdk/x64/linux/$name"
     "https://api.adoptium.net/v3/binary/version/jdk-17.0.21.1%2B2/linux/x64/jdk/hotspot/normal/eclipse?project=jdk"
     "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/$name"
+    "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jdk/x64/linux/$name"
   )
   log "JDK: $name"
   fetch_resilient "$DL/$name" "${urls[@]}" || { log "all JDK mirrors failed"; return 1; }
@@ -81,10 +97,12 @@ install_jdk() {
 install_flutter() {
   if [ -x "$FLUTTER_DIR/bin/flutter" ] && [ ! -f "$FLUTTER_DIR/.dsh-toolchain-incomplete" ]; then log "Flutter present"; return; fi
   local name="flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
-  local primary="https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/$name"
+  # googleapis (served from GitHub-runner-friendly GCS) first; flutter-io.cn is the China CDN and
+  # stalled through all 8 retries on build #2 (~18 min wasted) before googleapis served in 50s.
   local mirror="https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/$name"
+  local primary="https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/$name"
   log "Flutter: $name"
-  fetch_resilient "$DL/$name" "$primary" "$mirror" || { log "all Flutter mirrors failed"; return 1; }
+  fetch_resilient "$DL/$name" "$mirror" "$primary" || { log "all Flutter mirrors failed"; return 1; }
   echo "$FLUTTER_SHA256  $DL/$name" | sha256sum -c -
   mkdir -p "$FLUTTER_DIR"
   touch "$FLUTTER_DIR/.dsh-toolchain-incomplete"
@@ -98,6 +116,7 @@ install_cmdline_tools() {
   log "cmdline-tools: $name"
   fetch_resilient "$DL/$name" "https://dl.google.com/android/repository/$name" \
     "https://mirrors.cloud.tencent.com/AndroidSDK/$name" || { log "cmdline-tools download failed"; return 1; }
+  unzip -tqq "$DL/$name" >/dev/null 2>&1 || { log "cmdline-tools zip corrupt"; return 1; }
   rm -rf "$DL/cmdline-tools" && mkdir -p "$SDK_DIR/cmdline-tools"
   (cd "$DL" && unzip -q -o "$name")
   rm -rf "$SDK_DIR/cmdline-tools/latest"
