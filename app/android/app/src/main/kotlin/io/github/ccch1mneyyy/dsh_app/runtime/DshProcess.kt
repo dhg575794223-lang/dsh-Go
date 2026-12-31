@@ -240,7 +240,7 @@ class DshProcess(
         while (System.currentTimeMillis() < deadline && !stopping && !readyReported) {
             offset = pumpNewLogLines(log, offset)
             token = TOKEN_URL.findAll(runCatching { if (log.isFile) log.readText() else "" }.getOrDefault(""))
-                .lastOrNull()?.let { url -> TOKEN_PARAM.find(url)?.groupValues?.get(1) }
+                .lastOrNull()?.let { match -> TOKEN_PARAM.find(match.value)?.groupValues?.get(1) }
             if (token != null) {
                 readyReported = true
                 startupSignal.countDown()
@@ -310,7 +310,7 @@ class DshProcess(
     private fun recoverTokenFromLog(): String? {
         val token = TOKEN_URL.findAll(runCatching { if (stateFiles.log.isFile) stateFiles.log.readText() else "" }
             .getOrDefault(""))
-            .lastOrNull()?.let { url -> TOKEN_PARAM.find(url)?.groupValues?.get(1) }
+            .lastOrNull()?.let { match -> TOKEN_PARAM.find(match.value)?.groupValues?.get(1) }
             ?: return null
         writeTokenFile(token)
         return token
