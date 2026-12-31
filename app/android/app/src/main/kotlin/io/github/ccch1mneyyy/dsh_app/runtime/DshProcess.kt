@@ -128,6 +128,11 @@ class DshProcess(
         reapStrays(allowObservationGap = true).let { cleanup ->
             check(!cleanup.ownedRemaining) { "runtime cleanup incomplete; stop the engine and retry" }
         }
+        // The app-uid scan above is blind to the uid-0 root engine and its children. Before a cold
+        // start, reap every engine rooted at this same rootfs (root sweep by st_dev:st_ino), so a
+        // leftover instance from a previous app process can never survive to hold session.lock —
+        // that orphaned instance is exactly what produced the "这个对话正在别处使用" lock conflict.
+        sweepRootStrays()
         port = pickPort()
         direct = false
         tawc = false
@@ -503,6 +508,45 @@ class DshProcess(
 
     /** Reap a captured process tree before releasing ownership to another launch. */
     @Synchronized fun killStrays(): Boolean = reapStrays().complete
+
+    /**
+     * Root-side single-instance guard: `su -c` sweep every process rooted at this rootfs except
+     * none (keep = null), so the port is freed and the next cold start binds the canonical
+     * 3080 again instead of drifting to 3081/3082…. This is the only way to reap the uid-0
+     * engine the app-uid [reapStrays] cannot see. Best-effort: a sweep failure is logged, never
+     * thrown — the caller still proceeds to a normal (possibly port-drifted) start.
+     */
+    private fun sweepRootStrays() {
+        val started = System.currentTimeMillis()
+        try {
+            val proc = RootProcess.startSu(daemon.sweepArgv(rootfs, keep = null))
+            // The sweep shell TERMs, then backgrounds a deferred KILL; wait for the shell to exit.
+            runCatching { proc.waitFor() }
+            // Give TERM a moment to release the listening sockets before pickPort binds.
+            val deadline = started + 1_500L
+            while (System.currentTimeMillis() < deadline) {
+                if (!anyEngineListening()) break
+                Thread.sleep(50)
+            }
+            runCatching { proc.errorStream?.close() }
+            runCatching { proc.inputStream?.close() }
+        } catch (e: Exception) {
+            listener.onLog("[dsh-app] root engine sweep failed: ${e.message ?: e.javaClass.simpleName}", "system")
+        } finally {
+            daemon.clearState()
+        }
+    }
+
+    /**
+     * Whether any engine is still serving on the canonical port range. Cheap loopback probes only;
+     * used right after a sweep to make sure pickPort will get the low port back.
+     */
+    private fun anyEngineListening(): Boolean {
+        for (candidate in DEFAULT_PORT..DEFAULT_PORT + 20) {
+            if (canConnect(candidate)) return true
+        }
+        return false
+    }
 
     internal data class CleanupResult(val complete: Boolean, val ownedRemaining: Boolean, val canPruneTemp: Boolean = false)
 

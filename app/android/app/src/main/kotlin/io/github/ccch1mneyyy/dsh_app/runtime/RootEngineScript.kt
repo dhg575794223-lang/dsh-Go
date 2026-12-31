@@ -191,6 +191,41 @@ object RootEngineScript {
     fun stopCommand(pid: Int): String =
         "kill $pid 2>/dev/null || true; ( sleep 2; kill -9 $pid 2>/dev/null || true ) >/dev/null 2>&1 &"
 
+    /**
+     * `su -c` body that stops EVERY engine process rooted at [rootfs] except [keep], enforcing
+     * "one engine per rootfs". Runs as uid 0, so it can reap the uid-0 root engines that the
+     * app-uid process scan ([RuntimeProcessOwnership.scan] with `myUid`) is blind to — the whole
+     * cause of the multi-instance / `session/writer-held` bug.
+     *
+     * A process belongs to this engine iff `readlink /proc/PID/root` == [rootfs]: chroot'd engine
+     * descendants (node, MCP, phone relay) resolve there, while no other app or system process
+     * does. Only that exact, canonical path matches, so unrelated processes are never touched.
+     * [keep] (a live engine pid the app is about to reuse) and this sweep's own shell are spared.
+     * Newest-first is impossible by ctime on all ROMs, so the caller passes any survivor to keep;
+     * every other rooted process is TERM'd, then KILL'd after a 2s grace. Best-effort, never fails.
+     */
+    fun sweepCommand(rootfs: File, keep: Int? = null): String {
+        val r = shq(rootfs.canonicalPath)
+        val keepArg = keep?.let { shq(it.toString()) } ?: "''"
+        // Match by st_dev:st_ino, not by path string: the engine's /proc/PID/root resolves to
+        // /data/user/0/... while the app's filesDir is /data/data/... — the same directory under
+        // two Android aliases. Comparing `stat -Lc '%d:%i'` on the root link and the rootfs makes
+        // the alias irrelevant, so exactly the engine's chroot'd processes match and nothing else.
+        // `${d}` etc. use backslash-escaped `$` (literal); `$$` is the sweep shell, skipped.
+        return "keep=$keepArg; self=\$\$; " +
+            "rid=\$(stat -Lc '%d:%i' $r 2>/dev/null); " +
+            "victims=''; " +
+            "if [ -n \"\$rid\" ]; then " +
+            "for d in /proc/[0-9]*; do p=\${d#/proc/}; " +
+            "[ \"\$p\" = \"\$self\" ] && continue; [ \"\$p\" = \"\$keep\" ] && continue; " +
+            "rr=\$(stat -Lc '%d:%i' \"\$d/root\" 2>/dev/null) || continue; " +
+            "[ \"\$rr\" = \"\$rid\" ] && victims=\"\$victims \$p\"; done; fi; " +
+            "if [ -n \"\$victims\" ]; then " +
+            "kill \$victims 2>/dev/null || true; " +
+            "( sleep 2; kill -9 \$victims 2>/dev/null || true ) >/dev/null 2>&1 & " +
+            "fi"
+    }
+
     /** POSIX single-quote escaping: safe for `sh -c`, no injection from any path/env value. */
     fun shq(value: String): String {
         require('\u0000' !in value) { "root engine: NUL in shell argument" }

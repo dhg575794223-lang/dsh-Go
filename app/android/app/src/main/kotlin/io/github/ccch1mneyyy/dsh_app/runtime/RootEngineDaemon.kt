@@ -51,6 +51,15 @@ class RootEngineDaemon(
     fun stopArgv(pid: Int): List<String> =
         listOf("su", "-c", RootEngineScript.stopCommand(pid))
 
+    /**
+     * The `["su","-c", ...]` argv that reaps every engine rooted at [rootfs] except [keep] — the
+     * single-instance guard for the root runtime. The uid-0 engine is invisible to the app-uid
+     * process scan, so only a root sweep by `st_dev:st_ino` of `/proc/PID/root` can clear the
+     * orphaned instances that otherwise pile up and hold `session.lock`.
+     */
+    fun sweepArgv(rootfs: File, keep: Int? = null): List<String> =
+        listOf("su", "-c", RootEngineScript.sweepCommand(rootfs, keep))
+
     /** Clears pid/port so a stopped or crashed engine is never mistaken for a live one. */
     fun clearState() {
         runCatching { state.pid.delete() }

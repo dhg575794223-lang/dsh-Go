@@ -124,6 +124,46 @@ class RootEngineLifecycleTest {
         assertTrue(cmd.contains("kill -9 4321"))
     }
 
+    // ---- Single-instance guard: root sweep reaps the uid-0 engines the app-uid scan misses ----
+
+    @Test fun sweepMatchesByInodeNotPathAlias() {
+        val dir = stateDir()
+        val cmd = RootEngineScript.sweepCommand(dir)
+        // The engine's /proc/PID/root is /data/user/0/... while filesDir is /data/data/...: the
+        // same dir under two aliases, so the sweep must compare st_dev:st_ino, never the path.
+        assertTrue("compares device:inode of the rootfs", cmd.contains("stat -Lc '%d:%i'"))
+        assertTrue("compares against /proc/PID/root", cmd.contains("/root"))
+        // It must match by inode id, not by a plain readlink string equality on the root path.
+        assertTrue("uses rid (inode id) compare", cmd.contains("= \"\$rid\""))
+    }
+
+    @Test fun sweepEscapesItselfAndTheKeptPid() {
+        val dir = stateDir()
+        val cmd = RootEngineScript.sweepCommand(dir, keep = 4321)
+        // Keeps the live engine it is about to reuse, and never kills its own sweep shell.
+        assertTrue("spares the kept pid", cmd.contains("keep=4321"))
+        assertTrue("sets a self guard on the sweep shell", cmd.contains("self="))
+        assertTrue("skips pids equal to self", cmd.contains("= \"\$self\""))
+        assertTrue("TERMs then defers KILL", cmd.contains("kill \$victims"))
+        assertTrue("deferred KILL", cmd.contains("kill -9 \$victims"))
+    }
+
+    @Test fun sweepKeepsNoOneByDefault() {
+        val dir = stateDir()
+        val cmd = RootEngineScript.sweepCommand(dir)
+        // No keep pid -> empty keep, so every rooted process is a victim (cold-start guard).
+        assertTrue("default keep is empty", cmd.contains("keep=''"))
+    }
+
+    @Test fun daemonBuildsTheSweepArgv() {
+        val dir = stateDir()
+        val daemon = RootEngineDaemon(RootEngineScript.StateFiles(dir), probeFn = { false })
+        val argv = daemon.sweepArgv(dir, keep = null)
+        assertEquals("su", argv[0])
+        assertEquals("-c", argv[1])
+        assertTrue("carries the sweep body", argv[2].contains("stat -Lc"))
+    }
+
     // ---- The launcher writes the guest resolver as uid 0 (the app can't any more) -----------
 
     @Test fun launcherWritesResolvConfWhenDnsGiven() {
