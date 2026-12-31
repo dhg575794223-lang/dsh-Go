@@ -426,11 +426,38 @@ class DshProcess(
 
     private fun engineAlive(): Boolean = enginePid?.let { engineProcessAlive(it) } ?: (waiter?.isAlive == true)
 
-    /** A root engine pid is alive if /proc/<pid> exists and (best effort) still ours. */
-    private fun engineProcessAlive(pid: Int): Boolean = try {
-        File("/proc/$pid").exists()
-    } catch (_: Exception) {
-        false
+    /**
+     * Whether a root engine pid is still alive.
+     *
+     * The engine runs as uid 0 while this app is a normal app uid. On ROMs that mount /proc
+     * with `hidepid=invisible` (this device: `gid=3009,hidepid=invisible`), the app cannot see
+     * another uid's `/proc/<pid>` at all, so the old `File("/proc/$pid").exists()` probe reported
+     * a perfectly healthy engine as dead 77 ms after launch — `start failed: root engine exited
+     * before accepting connections`. It then SIGTERMed the live engine and looped forever.
+     *
+     * `kill(pid, 0)` asks the kernel directly whether the pid exists and is unaffected by hidepid
+     * (which only gates /proc visibility, not signal-existence checks). The results:
+     *   - ESRCH (No such process)      -> genuinely gone
+     *   - EPERM (Operation not permitted) -> alive, but owned by another uid we may not signal
+     *   - success                      -> alive and ours
+     * So: alive = "not ESRCH". This is the same cross-uid/hidepid-safe probe the platform uses.
+     */
+    private fun engineProcessAlive(pid: Int): Boolean {
+        // pid <= 0 is not a real process id. attach() can carry -1 (the probe records -1 when the
+        // port is live but the pid file is missing). Never let kill(-1, 0) run: it would probe
+        // every process. Treat an unknown id as alive (the safe direction — the port, not this
+        // probe, decides whether the engine is really there).
+        if (pid <= 0) return true
+        return try {
+            Os.kill(pid, 0)
+            true
+        } catch (e: ErrnoException) {
+            aliveFromKillErrno(e.errno)
+        } catch (_: Exception) {
+            // Unknown failure: do not declare the engine dead on a probe error (that is what caused
+            // the kill-the-healthy-engine loop); let the port liveness decide instead.
+            true
+        }
     }
 
     /** Detects a live engine from a prior app process. Starts nothing. */
@@ -621,6 +648,18 @@ class DshProcess(
         } catch (_: Exception) {
             false
         }
+
+        /**
+         * Decide whether `kill(pid, 0)` failing with [errno] means the process is still alive.
+         *
+         * The engine runs as uid 0; this app is a normal app uid. `kill(pid, 0)` probes process
+         * existence regardless of /proc `hidepid` (which hides another uid's /proc/<pid> from us).
+         *   - ESRCH (No such process)          -> gone
+         *   - EPERM (Operation not permitted)  -> alive, owned by another uid we may not signal
+         *   - anything else (EINVAL, …)        -> do not claim dead on an ambiguous probe
+         * Pure and testable; [engineProcessAlive] applies it to the real syscall result.
+         */
+        fun aliveFromKillErrno(errno: Int): Boolean = errno != OsConstants.ESRCH
 
         fun pickPort(): Int {
             for (candidate in DEFAULT_PORT..DEFAULT_PORT + 20) {
