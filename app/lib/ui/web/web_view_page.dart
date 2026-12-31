@@ -64,8 +64,11 @@ class WebViewPage extends StatefulWidget {
   /// lose their socket when Android suspends the WebView).
   final Duration? reloadAfterBackground;
 
-  /// The embedded site's page colour: painted before the first frame and used
-  /// for the fade behind the controls, so nothing flashes or shows a seam.
+  /// A fallback page colour: a frame that carries no [DshSurfaces] (a bare
+  /// test) paints this instead. A real app always has the theme, and
+  /// [_WebViewPageState._background] then paints that theme's own page tone —
+  /// the launch splash's colour, the 网页 frame's colour — so no frame between
+  /// the splash and the page's first paint can flash a different colour.
   final Color lightBackground;
   final Color darkBackground;
 
@@ -636,6 +639,15 @@ class _WebViewPageState extends State<WebViewPage> {
   WebPageInsets? _insets;
   WebPageInsets? _appliedInsets;
 
+  /// An insets write is in flight. The keyboard / status-bar slide reports a
+  /// new window frame almost every frame; without this each report launched its
+  /// own `runJavaScript`, a pile of JS evaluations stacked over the scrolling
+  /// page — felt as stutter. Coalesce them: run one, and if more arrived while
+  /// it ran, run the newest once more, so the page still ends on the settled
+  /// insets but the page isn't re-evaluated every frame of the slide.
+  bool _insetsRunning = false;
+  bool _insetsAgain = false;
+
   /// The keyboard the page is laid out for ([WebKeyboard]).
   final _keyboard = WebKeyboard();
   double _keyboardRaw = 0;
@@ -676,6 +688,8 @@ class _WebViewPageState extends State<WebViewPage> {
     _progress = 0;
     _error = null;
     _appliedInsets = null;
+    _insetsRunning = false;
+    _insetsAgain = false;
     _sidebarOpen = false;
     unawaited(_setUp(controller));
   }
@@ -935,7 +949,7 @@ class _WebViewPageState extends State<WebViewPage> {
     if (_bgFor != brightness) {
       _bgFor = brightness;
       if (!_gone) {
-        unawaited(_controller.setBackdrop(_background(brightness)).catchError((_) {}));
+        unawaited(_controller.setBackdrop(_background(context)).catchError((_) {}));
       }
     }
     if (dark != _dark) {
@@ -953,8 +967,31 @@ class _WebViewPageState extends State<WebViewPage> {
     if (_loading || _gone || insets == null || _appliedInsets == insets) {
       return;
     }
+    // One write at a time: a new frame that lands mid-write only marks the
+    // page for one more (the newest insets), instead of a pile of
+    // evaluations over the page as the keyboard or status bar slides.
+    if (_insetsRunning) {
+      _insetsAgain = true;
+      return;
+    }
+    _insetsApplied();
+  }
+
+  void _insetsApplied() {
+    final insets = _insets;
+    if (_loading || _gone || insets == null) return;
     _appliedInsets = insets;
-    unawaited(_controller.runJavaScript(insets.script).catchError((_) {}));
+    _insetsRunning = true;
+    _insetsAgain = false;
+    unawaited(
+      _controller
+          .runJavaScript(insets.script)
+          .catchError((_) {})
+          .whenComplete(() {
+            _insetsRunning = false;
+            if (_insetsAgain && mounted) _applyInsets();
+          }),
+    );
   }
 
   /// CSS + script that fit DSH Web to a touch screen; read once per app run.
@@ -994,7 +1031,19 @@ class _WebViewPageState extends State<WebViewPage> {
     unawaited(_controller.runJavaScript('window.__dshApp && window.__dshApp.toggleSidebar()').catchError((_) {}));
   }
 
-  Color _background(Brightness b) => b == Brightness.dark ? widget.darkBackground : widget.lightBackground;
+  /// The page behind the page. The theme's own page tone, when the frame
+  /// carries it: [theme.dart]'s surfaces start from the launch splash colour
+  /// (Mist Glass `#EBF1FE`, night `#1D222C`) and follow the user's 配色, so the
+  /// backdrop matches both the splash it comes from and the 网页 frame it
+  /// lives in — no white (or square-cornered) flash on the way in. A test with
+  /// no theme falls back to the widget's own two colours.
+  Color _background(BuildContext context) {
+    final surfaces = Theme.of(context).extension<DshSurfaces>();
+    if (surfaces != null) {
+      return Theme.of(context).brightness == Brightness.dark ? surfaces.backdropBottom : surfaces.backdropTop;
+    }
+    return Theme.of(context).brightness == Brightness.dark ? widget.darkBackground : widget.lightBackground;
+  }
 
   void _set(VoidCallback fn) {
     if (mounted) setState(fn);
@@ -1080,8 +1129,7 @@ class _WebViewPageState extends State<WebViewPage> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final bg = _background(theme.brightness);
+    final bg = _background(context);
     final media = MediaQuery.of(context);
     final keyboard = _keyboard.height;
     // The system's bottom padding shrinks as the keyboard slides in; the

@@ -120,7 +120,7 @@ class RootGate extends ConsumerStatefulWidget {
   ConsumerState<RootGate> createState() => _RootGateState();
 }
 
-class _RootGateState extends ConsumerState<RootGate> {
+class _RootGateState extends ConsumerState<RootGate> with WidgetsBindingObserver {
   bool _decided = false;
 
   /// Published this engine run's diagnostics snapshot (the agent reads it on demand).
@@ -154,6 +154,7 @@ class _RootGateState extends ConsumerState<RootGate> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (!isDesktop) return;
     // The tray's 配对手机 opens 设备; one asked for before this was built is answered now.
     void showDevices() => ref.read(desktopSectionProvider.notifier).show(DesktopSection.devices);
@@ -163,8 +164,27 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(_pairRequests?.cancel());
     super.dispose();
+  }
+
+  /// Back to the foreground on the local host: the engine was left running (a task was live,
+  /// so the detached engine kept going) or auto-stopped once idle. Re-attach/start it here so
+  /// the conversation and any in-flight work reappear by themselves — no 启动引擎 tap. A closed
+  /// WebView is not reloaded: [WebViewPage] keeps the page alive across a short background, so
+  /// a blind reload here would blink the screen. Only an idle runtime (installed/error) is
+  /// started; a live or transitioning one is left untouched.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !mounted) return;
+    if (isDesktop) return;
+    if (!ref.read(activeHostProvider).isLocal) return;
+    final status = ref.read(localRuntimeProvider).status;
+    final phase = status.phase;
+    if (phase != RuntimePhase.installed && phase != RuntimePhase.error) return;
+    if (!EngineControl.shouldAutoStart(status)) return;
+    unawaited(ref.read(localRuntimeProvider.notifier).start());
   }
 
   void _goTo(OnboardingStep? step) {

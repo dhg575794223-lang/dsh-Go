@@ -141,6 +141,7 @@ class DshProcess(
             launchArgv = stageOverlays(safe, phone, searchOverlay, authOverlay, speechOverlay),
             callerEnv = overlayEnv,
             port = port,
+            dns = deviceDns(),
         ).let { base ->
             // Storage and any extra `host:guest` binds from the caller become real mounts.
             base.copy(binds = RootEngineScript.bindsFrom(binds))
@@ -172,6 +173,20 @@ class DshProcess(
         waiter = thread(name = "dsh-root-monitor", isDaemon = true) {
             watchEngine()
         }
+    }
+
+    /**
+     * The device's resolver addresses, read here (no root needed) so the launcher can write the
+     * guest's `etc/resolv.conf` as uid 0 before the chroot — see [RootEngineScript.Launch.dns].
+     * Up to two network servers (IPv4 first) then the public fallbacks; empty only if the whole
+     * read fails, in which case the guest keeps whatever resolver its rootfs already had.
+     */
+    private fun deviceDns(): List<String> = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        val servers = cm?.getLinkProperties(cm.activeNetwork)?.dnsServers.orEmpty()
+        GuestSetup.pickDns(servers)
+    } catch (_: Exception) {
+        emptyList()
     }
 
     /** Re-attach to an engine that is already running from an earlier app process. */

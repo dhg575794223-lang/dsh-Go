@@ -46,8 +46,20 @@ object RootEngineScript {
      * [env] becomes the `/usr/bin/env -i` set (HOME=/root, PATH=..., ...).
      * [binds] are real `host:guest` mounts (the `/sdcard` storage, etc.) — the root
      * replacement for PRoot's fake `-b`.
+     * [dns] are the device's resolver addresses; written to the guest's
+     * `etc/resolv.conf` by the launcher (as uid 0, before the chroot) when non-empty.
+     * The app process can't write that file any more: the rootfs belongs to root
+     * now, so a PRoot-era app-side write fails `errno=13` and the engine is left
+     * with no resolver — the page then hangs on "加载 DSH Web…". The launcher runs
+     * as root and owns the private mount namespace, so it writes it here instead.
      */
-    data class Launch(val rootfs: File, val env: Map<String, String>, val command: List<String>, val binds: List<Pair<String, String>>)
+    data class Launch(
+        val rootfs: File,
+        val env: Map<String, String>,
+        val command: List<String>,
+        val binds: List<Pair<String, String>>,
+        val dns: List<String> = emptyList(),
+    )
 
     /** System trees bound into the rootfs so the chrooted engine sees real hardware. */
     private val OPTIONAL_SYSTEM_BINDS = listOf("system", "apex")
@@ -58,7 +70,7 @@ object RootEngineScript {
      * marker is dropped; the guest argv after it (starting `/bin/sh -c ...`) is what we
      * chroot-execute. The fixed guest env and the caller env are merged; PRoot-only keys go.
      */
-    fun plan(rootfs: File, launchArgv: List<String>, callerEnv: Map<String, String>, port: Int): Launch {
+    fun plan(rootfs: File, launchArgv: List<String>, callerEnv: Map<String, String>, port: Int, dns: List<String> = emptyList()): Launch {
         val envAt = launchArgv.indexOf("/usr/bin/env")
         // Root-shaped manifests start with `env -i` at index 0 (no proot prefix); accept >= 0.
         require(envAt >= 0 && launchArgv.getOrNull(envAt + 1) == "-i") { "root engine: manifest is not an env launch" }
@@ -80,7 +92,7 @@ object RootEngineScript {
         // are only valid pre-expansion). [launcherBody] hard-codes the complete real mount plan
         // (/dev /proc /sys /system /apex /dev/shm /dev/random /selinux), so template binds are
         // ignored; callers add the real host:guest binds they want (phone storage, etc.).
-        return Launch(rootfs.canonicalFile, env, guest, emptyList())
+        return Launch(rootfs.canonicalFile, env, guest, emptyList(), dns = dns.mapNotNull { it.trim() }.filter { it.isNotEmpty() })
     }
 
     /** Real `host:guest` bind mounts from caller bind specs (`host:guest`, or a bare `path`). */
@@ -155,6 +167,21 @@ object RootEngineScript {
             appendLine("if [ -e /dev/urandom ] && [ -e \"$r/dev/random\" ]; then mount --bind /dev/urandom \"$r/dev/random\" 2>/dev/null || true; fi")
             appendLine("if [ -d \"$r/sys/fs/selinux\" ]; then mount -t tmpfs tmpfs \"$r/sys/fs/selinux\" 2>/dev/null || true; fi")
             if (binds.isNotEmpty()) appendLine(binds)
+            // The guest's resolver, written here as uid 0 before the chroot: the app process
+            // can't write this file once the rootfs belongs to root (a PRoot-era app-side write
+            // is `errno=13`), and an engine with no resolver hangs the page on "加载 DSH Web…".
+            // Inside the private mount ns and to this rootfs only, so it vanishes with the process.
+            val dns = launch.dns.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(3)
+            if (dns.isNotEmpty()) {
+                // printf's format string carries the newline; the addresses are %s arguments
+                // (an IP can hold ':' — IPv6 — which shq single-quotes, so no injection here).
+                val addrs = dns.joinToString(" ") { q(it) }
+                appendLine(
+                    "mkdir -p \"$r/etc\" 2>/dev/null || true; " +
+                        "printf 'nameserver %s\\n' $addrs > \"$r/etc/resolv.conf\" 2>/dev/null && " +
+                        "printf 'options edns0\\n' >> \"$r/etc/resolv.conf\" 2>/dev/null || true",
+                )
+            }
             appendLine("export DSH_GO_RUNTIME_ROOT=$r")
             append("exec chroot $r /usr/bin/env -i $envLine $cmd")
         }

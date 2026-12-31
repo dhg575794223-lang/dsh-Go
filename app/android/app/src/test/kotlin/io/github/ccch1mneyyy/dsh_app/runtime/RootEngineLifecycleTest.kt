@@ -123,4 +123,47 @@ class RootEngineLifecycleTest {
         assertTrue(cmd.contains("kill 4321"))
         assertTrue(cmd.contains("kill -9 4321"))
     }
+
+    // ---- The launcher writes the guest resolver as uid 0 (the app can't any more) -----------
+
+    @Test fun launcherWritesResolvConfWhenDnsGiven() {
+        val dir = stateDir()
+        val launch = sampleLaunch(dir).copy(dns = listOf("192.168.1.1", "8.8.8.8"))
+        val body = RootEngineScript.launcherBody(launch, 41234)
+        assertTrue("writes the guest etc/resolv.conf", body.contains("etc/resolv.conf"))
+        assertTrue("names the first server as a %s arg", body.contains("192.168.1.1"))
+        assertTrue("names the second server", body.contains("8.8.8.8"))
+        assertTrue("uses printf's format-string newline, not a literal in the arg", body.contains("printf 'nameserver %s\\n'"))
+        // It is written before the chroot (so it lands in the guest's file, as root).
+        val at = body.indexOf("resolv.conf")
+        val chroot = body.indexOf("exec chroot ")
+        assertTrue(at in 0 until chroot)
+    }
+
+    @Test fun launcherSkipsResolvConfWithoutDns() {
+        val dir = stateDir()
+        val body = RootEngineScript.launcherBody(sampleLaunch(dir), 41234)
+        assertFalse("no resolver written when no DNS is given", body.contains("resolv.conf"))
+    }
+
+    @Test fun launcherDistinctsAndCapsDnsAtThree() {
+        val dir = stateDir()
+        val launch = sampleLaunch(dir).copy(dns = listOf("1.1.1.1", "1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"))
+        val body = RootEngineScript.launcherBody(launch, 41234)
+        // Distinct, then at most three: 1.1.1.1, 8.8.8.8, 9.9.9.9 — and not the dropped ones.
+        assertTrue(body.contains("1.1.1.1"))
+        assertTrue(body.contains("8.8.8.8"))
+        assertTrue(body.contains("9.9.9.9"))
+        assertFalse(body.contains("1.0.0.1"))
+    }
+
+    @Test fun planCarriesDnsIntoTheLaunch() {
+        val dir = stateDir()
+        val argv = listOf(
+            "/usr/bin/env", "-i", "HOME=/root", "PATH=/usr/local/bin:/usr/bin:/bin", "{GUEST_ENV}",
+            "/bin/sh", "-c", "exec /usr/local/bin/dsh web --host 127.0.0.1 --port {PORT} --no-open",
+        )
+        val launch = RootEngineScript.plan(dir, argv, emptyMap(), 41234, dns = listOf("10.0.0.1"))
+        assertEquals(listOf("10.0.0.1"), launch.dns)
+    }
 }
