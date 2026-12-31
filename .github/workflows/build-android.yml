@@ -1,0 +1,113 @@
+# 把本文件放到你 fork 的仓库里：.github/workflows/build-android.yml
+# 用途：在 GitHub 免费 runner 上编译 DSH Go 的 arm64 APK（debug 包，可直接安装）。
+#
+# 说明：
+# - 官方 release-apk.yml 绑定在项目自己的 self-hosted runner 上，fork 里跑不了，
+#   所以这里用官方同样的工具链脚本 setup-toolchain.sh 重新拼一条能跑的流程。
+# - setup-toolchain.sh 会把 Temurin JDK17、Flutter 3.47.7、Android SDK 全装到 $HOME/dev，
+#   并且用的是清华 / flutter-io.cn 镜像，下载不慢。
+# - 这里出的是 debug 包：不需要签名密钥、不需要 companion 资源包，开箱即用。
+#   想要 release 签名包，另见文末注释。
+name: Build DSH Go APK
+
+on:
+  workflow_dispatch:        # 手动点运行
+  push:
+    branches: [ main, master ]
+
+concurrency:
+  group: dshgo-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DEV_ROOT: ${{ github.workspace }}/.dev
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout（连子模块一起）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # DshGo 体积大，先清掉 runner 自带的没用的 SDK，腾 ~20G
+      - name: 释放磁盘空间
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          swap-storage: true
+
+      - name: 缓存 Flutter / pub / Gradle / Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.DEV_ROOT }}/.downloads
+            ${{ env.DEV_ROOT }}/flutter
+            ${{ env.DEV_ROOT }}/android-sdk
+            ~/.pub-cache
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            ~/.cargo/git
+            runtime/.cache
+          key: dshgo-toolchain-${{ runner.os }}-${{ hashFiles('tooling/setup-toolchain.sh', 'runtime/locks/**', '.github/workflows/build-android.yml') }}
+          restore-keys: dshgo-toolchain-${{ runner.os }}-
+
+      - name: 安装工具链（JDK17 + Flutter + Android SDK/NDK）
+        run: bash tooling/setup-toolchain.sh
+
+      - name: 编译内置 arm64 runtime
+        run: |
+          source tooling/env.sh
+          bash runtime/build-runtime.sh arm64-v8a
+
+      - name: 打 arm64 APK（debug，免签名）
+        run: |
+          source tooling/env.sh
+          bash tooling/build-apk.sh --debug -f arm64 --no-companion
+
+      - name: 收集 APK
+        run: |
+          out=app/build/app/outputs/flutter-apk
+          ls -lh "$out" || true
+          mkdir -p dist
+          find "$out" -name '*.apk' -exec cp -v {} dist/ \;
+          ls -lh dist
+
+      - name: 上传 APK 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: dshgo-arm64-debug
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+# ─────────────────────────────────────────────────────────────
+# 想出「已签名 release 包」时：
+#   1) 用 keytool 生成自己的 keystore，base64 后存成仓库 Secret：
+#      ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+#      ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD
+#   2) 把上面最后两个 step 换成：
+#        - name: 写入签名配置
+#          env: { KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}, ... }
+#          run: |
+#            echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+#            cat > app/android/key.properties <<EOF
+#            storeFile=$RUNNER_TEMP/release.jks
+#            storePassword=$ANDROID_KEYSTORE_PASSWORD
+#            keyAlias=$ANDROID_KEY_ALIAS
+#            keyPassword=$ANDROID_KEY_PASSWORD
+#            EOF
+#        - run: bash tooling/build-apk.sh -f arm64 --no-companion
+#   3) 若想要 companion 资源包（鲸鱼女孩），需自备 zip 放到
+#      app/assets/companion/whale-girl.zip 再去掉 --no-companion。
+# ─────────────────────────────────────────────────────────────
