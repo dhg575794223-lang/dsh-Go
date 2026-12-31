@@ -135,7 +135,10 @@ done
 export JAVA_HOME="$JDK_DIR"
 export ANDROID_HOME="$SDK_DIR" ANDROID_SDK_ROOT="$SDK_DIR"
 export PATH="$JDK_DIR/bin:$FLUTTER_DIR/bin:$SDK_DIR/cmdline-tools/latest/bin:$SDK_DIR/platform-tools:$SDK_DIR/emulator:$PATH"
-export PUB_HOSTED_URL="https://pub.flutter-io.cn" FLUTTER_STORAGE_BASE_URL="https://storage.flutter-io.cn"
+# pub (the Dart registry) serves reliably from pub.flutter-io.cn; keep it. But the *storage* mirror
+# (engine artifacts: flutter_embedding_debug jar, gen_snapshot, etc.) stalled with HTTP 522 on the
+# foreign hosted runner, so lead storage at the official GCS host the vanilla Flutter toolchain uses.
+export PUB_HOSTED_URL="https://pub.flutter-io.cn" FLUTTER_STORAGE_BASE_URL="https://storage.googleapis.com"
 
 # Versions Flutter's Gradle plugin defaults to (compileSdk / NDK).
 GRADLE_EXT=$(find "$FLUTTER_DIR/packages/flutter_tools/gradle/src/main" -name 'FlutterExtension.*' -print -quit)
@@ -159,8 +162,16 @@ cat > "$(dirname "$0")/env.sh" <<EOF
 export JAVA_HOME="$JDK_DIR"
 export ANDROID_HOME="$SDK_DIR"
 export ANDROID_SDK_ROOT="$SDK_DIR"
+# GitHub's ubuntu image pre-sets ANDROID_NDK_HOME/ANDROID_NDK_ROOT to its bundled NDK (27.3) under
+# /usr/local/lib/android/sdk — which the "free disk space" step deletes. The native library builds
+# (tawcroot, root-pty) honor ANDROID_NDK_HOME *before* ANDROID_HOME, so the stale pointer wins and
+# they fail with "No such file ... /ndk/27.3.../source.properties", silently dropping
+# libtawcroot.so + libdsh-pty.so from the APK. Pin both to the NDK this script actually installed.
+export ANDROID_NDK_HOME="$SDK_DIR/ndk/$NDK_VERSION"
+export ANDROID_NDK_ROOT="$SDK_DIR/ndk/$NDK_VERSION"
 export PUB_HOSTED_URL="https://pub.flutter-io.cn"
-export FLUTTER_STORAGE_BASE_URL="https://storage.flutter-io.cn"
+export FLUTTER_STORAGE_BASE_URL="https://storage.googleapis.com"
+export DSH_MAVEN_MIRRORS="0"
 export PATH="$JDK_DIR/bin:$FLUTTER_DIR/bin:$SDK_DIR/cmdline-tools/latest/bin:$SDK_DIR/platform-tools:$SDK_DIR/emulator:\$PATH"
 EOF
 log "done; source tooling/env.sh"

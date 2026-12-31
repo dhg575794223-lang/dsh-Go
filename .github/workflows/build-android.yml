@@ -24,6 +24,19 @@ permissions:
 
 env:
   DEV_ROOT: ${{ github.workspace }}/.dev
+  # The project's android/build.gradle.kts + settings.gradle.kts put aliyun mirrors ahead of the
+  # official repos unless DSH_MAVEN_MIRRORS=0. On a foreign GitHub runner aliyun returned
+  # HTTP 502 (Bad Gateway), failing every plugin's compileDebugJavaWithJavac. Force the official
+  # google()/mavenCentral() upstreams here.
+  DSH_MAVEN_MIRRORS: "0"
+  # Gradle fetches the Flutter engine jar (flutter_embedding_debug) from FLUTTER_STORAGE_BASE_URL.
+  # The China CDN (storage.flutter-io.cn) returned HTTP 522 on the runner; use the official host.
+  FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
+  # Redirect the pre-set (stale) ANDROID_NDK_HOME to the NDK that setup-toolchain.sh installs under
+  # DEV_ROOT; the native builds prefer ANDROID_NDK_HOME over ANDROID_HOME and would otherwise point
+  # at the deleted /usr/local SDK tree. (Pinned to the version flutter/tawcroot require.)
+  ANDROID_NDK_HOME: ${{ github.workspace }}/.dev/android-sdk/ndk/28.2.13676358
+  ANDROID_NDK_ROOT: ${{ github.workspace }}/.dev/android-sdk/ndk/28.2.13676358
 
 jobs:
   build:
