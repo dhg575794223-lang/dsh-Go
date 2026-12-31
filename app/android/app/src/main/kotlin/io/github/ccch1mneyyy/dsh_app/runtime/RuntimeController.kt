@@ -833,6 +833,27 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 env.putAll(pendingEnv)
                 workspaceRecovery.applyEnvironment(env)
                 PerformancePolicy.applyEngineEnvironment(app, env, manifest.launchArgv, manifest.launchEnv)
+                // Route the engine's own network through the device's local HTTP proxy (Clash/Mihomo,
+                // usually 127.0.0.1:7890) — but only when one is actually listening, and only when the
+                // caller left the proxy unset. The engine is a detached uid-0 process outside the app's
+                // per-UID VPN routing; with a fake-ip proxy it resolves names to 198.18.x and can't
+                // reach them, hanging the page on "加载 DSH Web…". Sending it through the proxy's CONNECT
+                // path sidesteps that. A dead port is never injected, so a phone without a proxy keeps
+                // its direct path exactly as before. Loopback (the engine's own UI) bypasses the proxy.
+                if (env.keys.none { it.equals("HTTP_PROXY", true) || it.equals("http_proxy", true) }) {
+                    if (localHttpProxyListening(DEFAULT_LOCAL_HTTP_PROXY_PORT)) {
+                        val proxy = "http://127.0.0.1:$DEFAULT_LOCAL_HTTP_PROXY_PORT"
+                        env["HTTP_PROXY"] = proxy
+                        env["HTTPS_PROXY"] = proxy
+                        env["http_proxy"] = proxy
+                        env["https_proxy"] = proxy
+                        if (env.keys.none { it.equals("NO_PROXY", true) || it.equals("no_proxy", true) }) {
+                            env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+                            env["no_proxy"] = "127.0.0.1,localhost,::1"
+                        }
+                        log("[dsh-app] engine network via local proxy 127.0.0.1:$DEFAULT_LOCAL_HTTP_PROXY_PORT", "system")
+                    }
+                }
                 if (safe) {
                     SafeMode.prepare(installer.rootfs, briefing())
                     env.putAll(SafeMode.GUEST_ENV)
@@ -991,6 +1012,18 @@ class RuntimeController private constructor(private val app: Context) : DshProce
 
     private fun noteDns(report: DnsConfigReport, source: DnsConfigSource) {
         dnsLog.line(report, source, System.currentTimeMillis(), SystemClock.elapsedRealtime())?.let { log(it, "system") }
+    }
+
+    /**
+     * True when something accepts a TCP connection on `127.0.0.1:port` — i.e. a local HTTP proxy
+     * (Clash/Mihomo) is actually up. A short connect probe, so a phone without one is never handed
+     * a dead proxy. The engine runs in the same network namespace as this process, so a loopback
+     * listener here is the same one the uid-0 engine will reach.
+     */
+    private fun localHttpProxyListening(port: Int): Boolean = try {
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 400); true }
+    } catch (_: Exception) {
+        false
     }
 
     /** The system blocked or restored this app's network (DshService's default network callback). */
@@ -1640,6 +1673,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
 
     companion object {
         private const val PREFS = "dsh_runtime"
+
+        /** Clash/Mihomo's default local HTTP+HTTPS (mixed) port; the engine's launch proxy. */
+        private const val DEFAULT_LOCAL_HTTP_PROXY_PORT = 7890
         private const val K_SAFE_STATE = "safeState"
         private const val K_SAFE_REASON = "safeReason"
         private const val K_STRIKES = "strikes"
