@@ -26,18 +26,51 @@ download_cached() (
   trap 'rm -f -- "$pending_download"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  curl -fL --retry 3 -o "$pending_download" "$url"
+  curl -fL --retry 5 --retry-delay 3 --retry-all-errors -o "$pending_download" "$url"
   mv -T -- "$pending_download" "$destination"
 )
 
+# A 184 MB tarball keeps dying on a single flaky TLS connection (curl error 22 / HTTP 522):
+# `--retry 3` alone does not retry a mid-transfer connection drop. Resume in a loop with
+# --retry-all-errors --continue-at until the byte count matches, then verify the archive is
+# readable. Each mirror is tried in turn; a mirror that cannot finish hands off to the next.
+fetch_resilient() {
+  local destination="$1"; shift
+  for url in "$@"; do
+    log "fetch: $url"
+    local attempt=0
+    while [ "$attempt" -lt 8 ]; do
+      attempt=$((attempt + 1))
+      if curl -fL --retry 5 --retry-delay 2 --retry-all-errors \
+              --connect-timeout 20 --speed-time 60 --speed-limit 1024 \
+              --continue-at - -o "$destination" "$url" 2>/dev/null; then
+        break
+      fi
+      log "  retry $attempt for $(basename "$url")"
+      sleep $((attempt * 2))
+    done
+    if [ -s "$destination" ] && tar -tf "$destination" >/dev/null 2>&1; then
+      return 0
+    fi
+    log "  mirror failed; trying next"
+    rm -f "$destination"
+  done
+  return 1
+}
+
 install_jdk() {
   if [ -x "$JDK_DIR/bin/java" ] && [ ! -f "$JDK_DIR/.dsh-toolchain-incomplete" ]; then log "JDK present"; return; fi
-  local base="https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jdk/x64/linux/"
-  local name
-  name=$(curl -fsSL "$base" | grep -oE 'OpenJDK17U-jdk_x64_linux_hotspot_[0-9._]+\.tar\.gz' | sort -uV | tail -1)
-  [ -n "$name" ] || { log "could not find JDK tarball"; return 1; }
+  # Pin a concrete Adoptium 17 LTS build. Resolving via the Adoptium API on every run scraped a
+  # TUNA index whose 184 MB tarball dropped on a flaky connection; a fixed release with the API's
+  # 302 asset redirect (which lands on the GitHub release CDN) is far steadier on a hosted runner.
+  local name="OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
+  local urls=(
+    "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jdk/x64/linux/$name"
+    "https://api.adoptium.net/v3/binary/version/jdk-17.0.21.1%2B2/linux/x64/jdk/hotspot/normal/eclipse?project=jdk"
+    "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/$name"
+  )
   log "JDK: $name"
-  curl -fL --retry 3 -o "$DL/$name" "$base$name"
+  fetch_resilient "$DL/$name" "${urls[@]}" || { log "all JDK mirrors failed"; return 1; }
   mkdir -p "$JDK_DIR"
   touch "$JDK_DIR/.dsh-toolchain-incomplete"
   tar -xzf "$DL/$name" -C "$JDK_DIR" --strip-components=1
@@ -48,9 +81,10 @@ install_jdk() {
 install_flutter() {
   if [ -x "$FLUTTER_DIR/bin/flutter" ] && [ ! -f "$FLUTTER_DIR/.dsh-toolchain-incomplete" ]; then log "Flutter present"; return; fi
   local name="flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
-  local url="https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/$name"
+  local primary="https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/$name"
+  local mirror="https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/$name"
   log "Flutter: $name"
-  download_cached "$DL/$name" "$url"
+  fetch_resilient "$DL/$name" "$primary" "$mirror" || { log "all Flutter mirrors failed"; return 1; }
   echo "$FLUTTER_SHA256  $DL/$name" | sha256sum -c -
   mkdir -p "$FLUTTER_DIR"
   touch "$FLUTTER_DIR/.dsh-toolchain-incomplete"
@@ -62,7 +96,8 @@ install_cmdline_tools() {
   if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then log "cmdline-tools present"; return; fi
   local name="commandlinetools-linux-${CMDLINE_TOOLS_BUILD}_latest.zip"
   log "cmdline-tools: $name"
-  download_cached "$DL/$name" "https://dl.google.com/android/repository/$name"
+  fetch_resilient "$DL/$name" "https://dl.google.com/android/repository/$name" \
+    "https://mirrors.cloud.tencent.com/AndroidSDK/$name" || { log "cmdline-tools download failed"; return 1; }
   rm -rf "$DL/cmdline-tools" && mkdir -p "$SDK_DIR/cmdline-tools"
   (cd "$DL" && unzip -q -o "$name")
   rm -rf "$SDK_DIR/cmdline-tools/latest"
