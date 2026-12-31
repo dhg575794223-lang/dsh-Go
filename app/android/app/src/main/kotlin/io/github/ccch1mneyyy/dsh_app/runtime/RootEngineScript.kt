@@ -30,6 +30,15 @@ import java.io.File
  */
 object RootEngineScript {
 
+    /**
+     * Seconds the sweep waits before escalating SIGTERM to `kill -9`. Some jobs ignore SIGTERM and
+     * keep their listening socket up; this deferred KILL is what actually frees the port. The
+     * caller's post-sweep poll window ([DshProcess.sweepRootStrays]) MUST outlast this value, or
+     * the app binds a drifted port while an old engine is still dying (the initial multi-orphan
+     * burst). Kept here so the shell and the poll window derive from one number.
+     */
+    const val SWEEP_KILL_DELAY_S = 2
+
     /** State files the app and the detached root engine share (all under the app files dir). */
     data class StateFiles(val dir: File) {
         val pid: File get() = File(dir, "root-engine.pid")
@@ -222,7 +231,7 @@ object RootEngineScript {
             "[ \"\$rr\" = \"\$rid\" ] && victims=\"\$victims \$p\"; done; fi; " +
             "if [ -n \"\$victims\" ]; then " +
             "kill \$victims 2>/dev/null || true; " +
-            "( sleep 2; kill -9 \$victims 2>/dev/null || true ) >/dev/null 2>&1 & " +
+            "( sleep $SWEEP_KILL_DELAY_S; kill -9 \$victims 2>/dev/null || true ) >/dev/null 2>&1 & " +
             "fi"
     }
 

@@ -520,10 +520,15 @@ class DshProcess(
         val started = System.currentTimeMillis()
         try {
             val proc = RootProcess.startSu(daemon.sweepArgv(rootfs, keep = null))
-            // The sweep shell TERMs, then backgrounds a deferred KILL; wait for the shell to exit.
+            // The sweep shell TERMs, then backgrounds a deferred `kill -9` that fires
+            // RootEngineScript.SWEEP_KILL_DELAY_S seconds in; wait for the shell to exit. The poll
+            // window below MUST outlast that deferred KILL, else a job that ignores SIGTERM keeps
+            // its listener up while we pickPort and we drift off 3080 (the initial five-orphan burst
+            // is exactly this case). Window = KILL delay + a 2s margin for the kernel to tear the
+            // listening sockets down.
             runCatching { proc.waitFor() }
-            // Give TERM a moment to release the listening sockets before pickPort binds.
-            val deadline = started + 1_500L
+            // Give TERM + the deferred KILL time to release the listening sockets before pickPort.
+            val deadline = started + (RootEngineScript.SWEEP_KILL_DELAY_S + 2) * 1_000L
             while (System.currentTimeMillis() < deadline) {
                 if (!anyEngineListening()) break
                 Thread.sleep(50)

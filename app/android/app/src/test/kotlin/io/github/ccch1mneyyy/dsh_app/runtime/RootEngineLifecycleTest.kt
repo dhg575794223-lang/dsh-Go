@@ -155,6 +155,19 @@ class RootEngineLifecycleTest {
         assertTrue("default keep is empty", cmd.contains("keep=''"))
     }
 
+    @Test fun sweepDeferredKillUsesTheSharedDelay() {
+        val dir = stateDir()
+        val cmd = RootEngineScript.sweepCommand(dir)
+        // The escalated KILL must use the shared delay constant, so the caller's poll window
+        // (which derives from the same constant) provably outlasts it. If these ever diverge, the
+        // initial multi-orphan burst re-drifts the port off 3080.
+        assertTrue(
+            "deferred KILL waits SWEEP_KILL_DELAY_S",
+            cmd.contains("sleep ${RootEngineScript.SWEEP_KILL_DELAY_S}; kill -9"),
+        )
+        assertTrue("delay is at least 1s", RootEngineScript.SWEEP_KILL_DELAY_S >= 1)
+    }
+
     @Test fun daemonBuildsTheSweepArgv() {
         val dir = stateDir()
         val daemon = RootEngineDaemon(RootEngineScript.StateFiles(dir), probeFn = { false })
