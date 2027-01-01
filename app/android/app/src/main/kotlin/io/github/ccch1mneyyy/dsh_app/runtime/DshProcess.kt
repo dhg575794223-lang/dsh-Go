@@ -207,15 +207,27 @@ class DshProcess(
         listener.onLog("[dsh-app] re-attached to running root engine (pid ${existing.pid}, port ${existing.port})", "system")
         waiter = thread(name = "dsh-root-monitor", isDaemon = true) {
             // probe() already confirmed the port is listening, so this is a genuine re-attach.
-            // The token is only needed for the UI's authenticated URL, never for liveness, so the
-            // order is: on-disk token, then the token line the engine already printed into its log
-            // (recoverable and re-cached), then a short wait for a file mid-flush, and finally the
-            // port alone. The old path re-tailed the log and called failStart on a miss, which
-            // SIGTERMed a perfectly healthy engine on reopen — that is gone.
-            val token = readTokenFile() ?: recoverTokenFromLog() ?: awaitToken(TOKEN_BACKING_READ_MS)
+            // The token is only needed for the UI's authenticated URL, never for liveness.
+            //
+            // The on-disk token can be STALE: after the engine restarts, the fresh engine mints a new
+            // token and prints it into its log, but a `root-engine.token` value from the prior run
+            // lingers and no longer authenticates. Attaching with it makes the WebView 401 → the user
+            // sees "can't connect to the engine". So do not trust the file first: probe the *live*
+            // engine and use whichever candidate it actually accepts (log token first — it is written
+            // by this very engine — then the on-disk file as a last resort). If neither authenticates
+            // (a re-attached engine may still be flushing), wait briefly, then fall back to the log
+            // token so the log's fresh value wins over the stale file.
+            val logToken = recoverTokenFromLog()           // re-caches the log's token to disk when found
+            val fileToken = readTokenFile()
+            val token = listOfNotNull(
+                logToken?.takeIf { tokenAccepted(port, it) },
+                fileToken?.takeIf { tokenAccepted(port, it) },
+                awaitAcceptedToken(),
+                logToken,                                   // last resort: the engine's own printed token
+            ).firstOrNull() ?: fileToken ?: ""
             readyReported = true
             startupSignal.countDown()
-            listener.onReady(this, "http://127.0.0.1:$port", token ?: "")
+            listener.onReady(this, "http://127.0.0.1:$port", token)
             drainAndWatchForDeath()
         }
     }
@@ -337,17 +349,19 @@ class DshProcess(
     }
 
     /**
-     * Polls for the token file to appear (a re-attached engine may still be flushing it). Returns
-     * the token if it lands in time, otherwise null; never calls [failStart] — the port is what
-     * proves a re-attach, the token is only needed for the UI's authenticated URL.
+     * Polls briefly for a token the live engine actually accepts. A re-attached engine may still be
+     * flushing its token file or finishing startup, so a first probe can miss; retry until one of the
+     * on-disk / in-log candidates authenticates or [TOKEN_BACKING_READ_MS] elapses. Returns the
+     * accepted token, or null. Never calls [failStart] — the port is what proves a re-attach.
      */
-    private fun awaitToken(timeoutMs: Long): String? {
-        val deadline = System.currentTimeMillis() + timeoutMs
+    private fun awaitAcceptedToken(): String? {
+        val deadline = System.currentTimeMillis() + TOKEN_BACKING_READ_MS
         while (System.currentTimeMillis() < deadline && !stopping) {
-            readTokenFile()?.let { return it }
+            recoverTokenFromLog()?.let { if (tokenAccepted(port, it)) return it }
+            readTokenFile()?.let { if (tokenAccepted(port, it)) return it }
             Thread.sleep(100)
         }
-        return readTokenFile()
+        return null
     }
 
     /**
@@ -643,11 +657,10 @@ class DshProcess(
         private val TOKEN_PARAM = Regex("""[?&#]token=([A-Za-z0-9._~%-]+)""")
         private val SECRET_KEY = Regex("(?i)(key|token|secret|password)")
 
-        fun canConnect(port: Int): Boolean = try {
-            Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 500); true }
-        } catch (_: Exception) {
-            false
-        }
+        fun canConnect(port: Int): Boolean = RootEngineProbe.canConnect(port)
+
+        /** Whether the live engine accepts [token] (fix for stale-token re-attach). */
+        fun tokenAccepted(port: Int, token: String): Boolean = RootEngineProbe.tokenAccepted(port, token)
 
         /**
          * Decide whether `kill(pid, 0)` failing with [errno] means the process is still alive.
