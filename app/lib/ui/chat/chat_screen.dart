@@ -445,7 +445,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _liveScreenCallStarter = ref.read(liveScreenCallStarterProvider.notifier);
-    _liveScreenCallOwner = _liveScreenCallStarter!.register(_startLinkedCall);
+    _liveScreenCallOwner = _liveScreenCallStarter!.register(
+      _startLinkedCall,
+      sessionId: () => _draftKey == 'new' ? null : _draftKey,
+    );
     _scheduleInteraction();
     ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
     _voice = chatVoiceInput(ref, _input, () => mounted);
@@ -1763,11 +1766,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   /// 「语音通话」 with this conversation (a new chat gets its conversation
   /// with the first thing said); [ownsDraft]: still the conversation it was asked from.
-  Future<void> _startCall(bool Function() ownsDraft, {void Function(Future<void> call)? onStart}) async {
+  Future<void> _startCall(
+    bool Function() ownsDraft, {
+    void Function(Future<void> call)? onStart,
+    bool Function()? stillWanted,
+  }) async {
     final host = ref.read(activeHostProvider);
     // Dictation gives the microphone back first (what it heard so far goes, as on a draft switch).
     await _voice.cancel();
-    if (!mounted || !ownsDraft() || ref.read(activeHostProvider) != host) return;
+    if (!mounted ||
+        !ownsDraft() ||
+        ref.read(activeHostProvider) != host ||
+        (stillWanted != null && !stillWanted())) {
+      return;
+    }
     final sessionId = ref.read(currentSessionProvider);
     final listed = sessionId == null ? null : ref.read(chatProvider(sessionId)).title;
     final title = listed != null && listed.trim().isNotEmpty ? chatTitleShown(listed.trim()) : appL10n.commonNewChat;
@@ -1806,26 +1818,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   /// header's 语音通话 key (session creation, pending choices, dictation release).
   Future<void> _startLinkedCall() async {
     final scope = _draftScope;
+    final container = ProviderScope.containerOf(context, listen: false);
     var opened = false;
     await _startCall(
       () => mounted && identical(_draftScope, scope),
+      stillWanted: () => container.read(liveScreenCallLinkedProvider),
       onStart: (call) {
         opened = true;
-        unawaited(call.whenComplete(_afterLinkedCall));
+        unawaited(call.whenComplete(() => _afterLinkedCall(container)));
       },
     );
     if (!opened) {
-      ref.read(liveScreenCallLinkedProvider.notifier).set(false);
+      container.read(liveScreenCallLinkedProvider.notifier).set(false);
     }
   }
 
   /// The linked call closed: stop screen sharing too, unless the person already
   /// stopped the screen (the stop hook cleared the link before ending the call).
-  Future<void> _afterLinkedCall() async {
-    if (!mounted) return;
-    final linked = ref.read(liveScreenCallLinkedProvider);
-    ref.read(liveScreenCallLinkedProvider.notifier).set(false);
-    if (!linked) return;
+  Future<void> _afterLinkedCall(ProviderContainer container) async {
+    final linked = container.read(liveScreenCallLinkedProvider);
+    container.read(liveScreenCallLinkedProvider.notifier).set(false);
+    if (!linked || !mounted) return;
     try {
       await runNativeTap(
         context,

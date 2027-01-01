@@ -62,19 +62,19 @@ import 'speech_ui.dart';
 /// A chat screen lends its normal call start (session creation, pending new-chat
 /// choices, dictation release) so the live-screen link follows the same path.
 typedef LiveScreenCallStart = Future<void> Function();
+typedef LiveScreenCallEntry = ({Object owner, String? Function() sessionId, LiveScreenCallStart start});
 
-final liveScreenCallStarterProvider =
-    NotifierProvider<LiveScreenCallStarter, List<({Object owner, LiveScreenCallStart start})>>(
-      LiveScreenCallStarter.new,
-    );
+final liveScreenCallStarterProvider = NotifierProvider<LiveScreenCallStarter, List<LiveScreenCallEntry>>(
+  LiveScreenCallStarter.new,
+);
 
-class LiveScreenCallStarter extends Notifier<List<({Object owner, LiveScreenCallStart start})>> {
+class LiveScreenCallStarter extends Notifier<List<LiveScreenCallEntry>> {
   @override
-  List<({Object owner, LiveScreenCallStart start})> build() => const [];
+  List<LiveScreenCallEntry> build() => const [];
 
-  Object register(LiveScreenCallStart start) {
+  Object register(LiveScreenCallStart start, {required String? Function() sessionId}) {
     final owner = Object();
-    state = [...state, (owner: owner, start: start)];
+    state = [...state, (owner: owner, sessionId: sessionId, start: start)];
     return owner;
   }
 

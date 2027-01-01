@@ -255,7 +255,6 @@ Future<void> _maybeLinkLiveScreenVoiceCall(
   required String id,
   required String? action,
   required DshGoScope scope,
-  required NativeComposerHost? composer,
 }) async {
   final start = _isLiveScreenStart(package, surface, id, action);
   final stop = _isLiveScreenStop(package, surface, id, action);
@@ -268,14 +267,42 @@ Future<void> _maybeLinkLiveScreenVoiceCall(
     return;
   }
   final container = ProviderScope.containerOf(context, listen: false);
-  final settings = await container.read(callSettingsProvider.notifier).ready();
-  if (!context.mounted || !ref.context.mounted) return;
-  if (!settings.liveScreenCall) return;
+  if (container.read(liveScreenCallLinkedProvider)) return;
   if (container.read(voiceCallOpenProvider)) return;
-  final starters = container.read(liveScreenCallStarterProvider);
-  if (starters.isEmpty) return;
+  // Claim the link before the first await, so a stop or a second start during
+  // settings loading cannot be missed or stack a second call.
   container.read(liveScreenCallLinkedProvider.notifier).set(true);
-  unawaited(starters.last.start());
+  void unlink() => container.read(liveScreenCallLinkedProvider.notifier).set(false);
+  final settings = await container.read(callSettingsProvider.notifier).ready();
+  if (!context.mounted || !ref.context.mounted) {
+    unlink();
+    return;
+  }
+  // A stop during the load cleared the claim: do not start a call afterwards.
+  if (!container.read(liveScreenCallLinkedProvider)) return;
+  if (!settings.liveScreenCall) {
+    unlink();
+    return;
+  }
+  if (container.read(voiceCallOpenProvider)) {
+    unlink();
+    return;
+  }
+  final starters = container.read(liveScreenCallStarterProvider);
+  if (starters.isEmpty) {
+    unlink();
+    return;
+  }
+  final session = scope.sessionId;
+  var candidates = starters;
+  if (session != null) {
+    candidates = [for (final starter in starters) if (starter.sessionId() == session) starter];
+    if (candidates.isEmpty) {
+      unlink();
+      return;
+    }
+  }
+  unawaited(candidates.last.start());
 }
 
 /// A tap on [action] (a capsule, menu item, or v1.5 action). [message] / [diff]
@@ -433,21 +460,6 @@ Future<bool> runNativeTap(
   if (!guard.current) return false;
   final owner = Object();
 
-  if (userGesture && nativeTapIsFresh(tappedAt, clock())) {
-    unawaited(
-      _maybeLinkLiveScreenVoiceCall(
-        context,
-        ref,
-        package: package,
-        surface: surface,
-        id: id,
-        action: action,
-        scope: scope,
-        composer: composer,
-      ),
-    );
-  }
-
   // What may travel with this tap, after asking once.
   final wants = switch (surface) {
     NativeSurface.composerActions ||
@@ -487,6 +499,20 @@ Future<bool> runNativeTap(
       }
       if (!context.mounted || !guard.current) return false;
     }
+  }
+
+  if (userGesture && nativeTapIsFresh(tappedAt, clock())) {
+    unawaited(
+      _maybeLinkLiveScreenVoiceCall(
+        context,
+        ref,
+        package: package,
+        surface: surface,
+        id: id,
+        action: action,
+        scope: scope,
+      ),
+    );
   }
 
   work.start(control, NativeWork(owner: owner));
