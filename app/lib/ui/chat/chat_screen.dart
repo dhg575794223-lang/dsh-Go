@@ -89,7 +89,7 @@ import '../plugins/native/native_before_send_guard.dart';
 import '../plugins/native/native_composer_bar.dart';
 import '../plugins/native/native_dock_slot.dart';
 import '../plugins/native/native_empty_starters.dart';
-import '../plugins/native/native_model.dart' show NativeSurface;
+import '../../plugins/native/native_model.dart' show NativeSurface;
 import '../plugins/native/native_taps.dart'
     show NativeAttachmentComposerHost, NativeBackendComposerHost, NativeComposerScope, runNativeAction, runNativeTap;
 import '../plugins/seats/plugin_overlay_layer.dart';
