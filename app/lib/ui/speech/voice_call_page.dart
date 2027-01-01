@@ -15,6 +15,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:dsh_client/dsh_client.dart' show DshGoScope;
 
 import '../../companion/companion_call.dart';
 import '../../companion/companion_state.dart' show companionSessionsProvider;
@@ -22,6 +23,8 @@ import '../../companion/companion_voice.dart';
 import '../../companion/companion_voice_source.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
+import '../../plugins/native/native_model.dart' show NativeSurface;
+import '../../plugins/native/native_surface.dart' show NativeSurfaceKey, NativeSurfaceState, nativeSurfaceProvider;
 import '../../performance/performance_state.dart';
 import '../../state/android_features.dart' show operatingSystemProvider;
 import '../../speech/call/chat_call.dart';
@@ -36,6 +39,7 @@ import '../../speech/voice_cloud.dart';
 import '../../state/account_state.dart';
 import '../../state/app_notes.dart';
 import '../../state/hosts_state.dart' show activeHostProvider;
+import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../../state/notify_state.dart';
 import '../../state/voice_settings.dart';
 import '../../state/voice_state.dart';
@@ -189,6 +193,12 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
   void Function(UsageOutcome, {UsageOperation? actual})? _callConnect;
   void Function(UsageOutcome, {UsageOperation? actual})? _callSession;
 
+  /// Watches the live-screen strip while this call is linked to screen
+  /// sharing, so a stopped or never-started screen ends the call.
+  ProviderSubscription<NativeSurfaceState>? _screenWatch;
+  Timer? _screenWatchdog;
+  bool _sawLiveScreenOn = false;
+
   // Her, when she is the backdrop.
   final _stage = CompanionStageController();
   bool _stageReady = false;
@@ -290,6 +300,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
     ref.read(voiceCallDismissProvider.notifier).set(() {
       if (mounted && _call.phase != CallPhase.ended) _call.hangUp();
     });
+    if (ref.read(liveScreenCallLinkedProvider)) _watchLinkedLiveScreen();
     // Felt only: the call's sounds are the microphone's own, as it opens and closes (_arrived).
     Feel.haptic(Haptic.press);
     _enter.forward();
@@ -512,6 +523,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _screenWatchdog?.cancel();
+    _screenWatch?.close();
     unawaited(_live?.stop());
     _leave?.cancel();
     _enter.dispose();
@@ -522,6 +535,51 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
       ..dispose();
     _scene.dispose();
     super.dispose();
+  }
+
+  static bool _liveScreenOnText(String text) =>
+      text.startsWith('看屏中') || (text.startsWith('Live ') && text != 'Live off');
+
+  static bool _liveScreenOffText(String text) => text == '看屏已关' || text == 'Live off';
+
+  /// A linked call lives while screen sharing runs: if the screen stops on its
+  /// own, never comes up (capture failed), hang up the call. The screen is
+  /// also stopped again when the call closes, so a late start cannot linger.
+  void _watchLinkedLiveScreen() {
+    _screenWatch = ref.listenManual(
+      nativeSurfaceProvider(
+        NativeSurfaceKey(
+          package: 'local-live-screen',
+          surface: NativeSurface.composerStrip,
+          id: 'live-strip',
+          scope: DshGoScope(sessionId: ref.read(currentSessionProvider)),
+          live: true,
+        ),
+      ),
+      (_, next) => _onLiveScreenState(next),
+      fireImmediately: true,
+    );
+    _screenWatchdog = Timer(const Duration(seconds: 20), () {
+      if (!mounted || _sawLiveScreenOn || _call.phase == CallPhase.ended) return;
+      if (ref.read(liveScreenCallLinkedProvider)) _call.hangUp();
+    });
+  }
+
+  void _onLiveScreenState(NativeSurfaceState state) {
+    if (!mounted || _call.phase == CallPhase.ended) return;
+    final data = state.data;
+    if (data is! Map) return;
+    final text = data['text'];
+    if (text is! String) return;
+    if (_liveScreenOnText(text)) {
+      _sawLiveScreenOn = true;
+      _screenWatchdog?.cancel();
+      _screenWatchdog = null;
+      return;
+    }
+    if (_sawLiveScreenOn && _liveScreenOffText(text) && ref.read(liveScreenCallLinkedProvider)) {
+      _call.hangUp();
+    }
   }
 
   void _hangUp() {
