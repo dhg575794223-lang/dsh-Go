@@ -245,7 +245,15 @@ const targets = []
 if (typeof cfg.abstract === 'string' && cfg.abstract) targets.push({ path: '\0' + cfg.abstract, what: 'unix @' + cfg.abstract })
 if (Number.isInteger(cfg.tcpPort) && cfg.tcpPort > 0) targets.push({ host: '127.0.0.1', port: cfg.tcpPort, what: 'tcp 127.0.0.1:' + cfg.tcpPort })
 
-process.stdout.on('error', function (e) { process.exit(e.code === 'EPIPE' ? 0 : 1) })
+// Lifecycle: this process is a child of DSH's MCP client, which is a child of the engine's node.
+// When the engine stops, node does NOT kill its spawned children, so without these two handlers an
+// orphaned relay outlives the engine and keeps retrying a bridge that is gone — the "phone bridge
+// unreachable" storm that filled dsh.log across every restart. Exit as soon as either side of our
+// stdio goes away: stdin EOF means the MCP client (our parent) is gone; a stdout write error means
+// the same. Either way there is no session left to serve, so one clean exit, never a retry loop.
+process.stdout.on('error', function () { process.exit(0) })
+process.stdin.on('end', function () { process.exit(0) })
+process.stdin.on('close', function () { process.exit(0) })
 
 function attempt (i) {
   if (i >= targets.length) { say('phone bridge unreachable'); process.exit(1) }
@@ -265,7 +273,7 @@ function attempt (i) {
     clearTimeout(timer)
     if (!up) { say(t.what + ': ' + (e.code || e.message)); attempt(i + 1); return }
     say('bridge connection error: ' + (e.code || e.message))
-    process.exit(1)
+    process.exit(0)
   })
   sock.on('close', function () { if (up) process.exit(0) })
 }

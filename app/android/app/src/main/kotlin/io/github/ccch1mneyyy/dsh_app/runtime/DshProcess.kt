@@ -210,13 +210,18 @@ class DshProcess(
         // to the stop path. With a null pid the engine is still treated as alive (engineAlive falls
         // back to the port/waiter) but stop() will never signal -1; the port-death watcher handles it.
         enginePid = existing.pid.takeIf { it > 1 }
-        port = existing.port
+        // The port in `root-engine.port` is the app's pre-launch *guess*; the engine may have bound a
+        // different one (the previous listener was still releasing the guessed port when it started).
+        // Probe the port the engine itself printed into its log, which is authoritative; fall back to
+        // the recorded one only when the log has no URL yet.
+        val livePort = printedPort() ?: existing.port
+        port = livePort
         direct = false
         tawc = false
         launchDiagnostics.selected("root", null)
         launchDiagnostics.spawned()
         startupSignal.countDown()
-        listener.onLog("[dsh-app] re-attached to running root engine (pid ${existing.pid}, port ${existing.port})", "system")
+        listener.onLog("[dsh-app] re-attached to running root engine (pid ${existing.pid}, port $livePort)", "system")
         waiter = thread(name = "dsh-root-monitor", isDaemon = true) {
             // probe() already confirmed the port is listening, so this is a genuine re-attach.
             // The token is only needed for the UI's authenticated URL, never for liveness.
@@ -313,26 +318,35 @@ class DshProcess(
      * for the engine dying. Returns true if the engine went ready and the watch ran.
      */
     private fun confirmReadyAndWatch(token: String, initialOffset: Long): Boolean {
-        val base = "http://127.0.0.1:$port"
+        // The engine prints the URL it actually bound (`dsh web: http://127.0.0.1:<port>/?token=…`).
+        // That port can differ from the one pickPort picked: if our probe raced the previous engine's
+        // not-yet-released listener, we chose 3080 but the fresh engine, finding it taken a moment
+        // later, bound 3081. Probing our guessed `port` then found nothing and declared a healthy
+        // engine dead ("exited before accepting connections") — the cold-start/restart failure storm.
+        // So trust the engine's own printed URL for liveness; keep `port` only as the fallback until
+        // that line appears.
+        var livePort = port
+        var base = "http://127.0.0.1:$livePort"
         val readyDeadline = System.currentTimeMillis() + 90_000
         var delayMs = 20L
         var offset = initialOffset
         while (System.currentTimeMillis() < readyDeadline && !stopping) {
             offset = pumpNewLogLines(stateFiles.log, offset)
-            if (canConnect(port)) {
+            printedPort()?.let { if (it != livePort) { livePort = it; base = "http://127.0.0.1:$livePort" } }
+            if (canConnect(livePort)) {
                 readyReported = true
                 listener.onReady(this, base, token)
                 break
             }
             if (!engineAlive()) {
-                failStart("root engine exited before accepting connections on port $port")
+                failStart("root engine exited before accepting connections on port $livePort")
                 return false
             }
             Thread.sleep(delayMs)
             delayMs = when { delayMs < 50L -> 50L; delayMs < 100L -> 100L; else -> 250L }
         }
         if (!readyReported) {
-            if (!stopping) failStart("token seen but port $port never accepted connections")
+            if (!stopping) failStart("token seen but port $livePort never accepted connections")
             return false
         }
         // Steady state: drain the log and watch for engine death. Death is the port no longer
@@ -340,7 +354,7 @@ class DshProcess(
         var misses = 0
         while (!stopping) {
             offset = pumpNewLogLines(stateFiles.log, offset)
-            if (canConnect(port)) {
+            if (canConnect(livePort)) {
                 misses = 0
             } else if (++misses >= 6) { // ~3s of consecutive refusals
                 reportExit(readExitCode() ?: 0)
@@ -349,6 +363,19 @@ class DshProcess(
             Thread.sleep(500)
         }
         return true
+    }
+
+    /**
+     * The port the engine printed into its log (`dsh web: http://127.0.0.1:<port>/?token=…`), or null
+     * before that line. This is the engine's own bound port, which is authoritative; [port] is only
+     * our pre-launch guess.
+     */
+    private fun printedPort(): Int? = try {
+        if (!stateFiles.log.isFile) null
+        else PortInUrl.findAll(stateFiles.log.readText()).lastOrNull()
+            ?.groupValues?.get(1)?.toIntOrNull()
+    } catch (_: Exception) {
+        null
     }
 
     /**
@@ -492,7 +519,16 @@ class DshProcess(
     }
 
     /** Detects a live engine from a prior app process. Starts nothing. */
-    fun probe(): RootEngineDaemon.Attached? = daemon.probe()
+    fun probe(): RootEngineDaemon.Attached? = daemon.probe() ?: run {
+        // `root-engine.port` holds the app's pre-launch guess; a fresh engine that found that guess
+        // taken bound a different port and printed it. If the file's port no longer answers, probe
+        // the printed one before concluding "no engine" (which would trigger a cold start + sweep
+        // that kills the still-healthy engine).
+        val p = printedPort() ?: return null
+        if (!canConnect(p)) return null
+        val pid = readPidFile() ?: -1
+        RootEngineDaemon.Attached(pid, p, readTokenFile())
+    }
 
     /** Waits for the monitor to finish; zero waits until completion. */
     fun awaitExit(millis: Long = 0): Boolean {
@@ -685,6 +721,13 @@ class DshProcess(
         private const val TOKEN_BACKING_READ_MS = 5_000L
         private val TOKEN_URL = Regex("""https?://[^\s'"]*[?&#]token=[A-Za-z0-9._~%-]+""")
         private val TOKEN_PARAM = Regex("""[?&#]token=([A-Za-z0-9._~%-]+)""")
+        /**
+         * `dsh web: http://127.0.0.1:<port>/?token=…` — the engine's own bound port (authoritative).
+         * Anchored on the `dsh web:` prefix: a bare `127.0.0.1:<port>` also appears in phone-bridge
+         * TCP lines, which print *after* the web URL, so an unanchored last-match would grab the
+         * bridge port instead of the web port.
+         */
+        private val PortInUrl = Regex("""dsh web: https?://127\.0\.0\.1:(\d{2,5})""")
         private val SECRET_KEY = Regex("(?i)(key|token|secret|password)")
 
         fun canConnect(port: Int): Boolean = RootEngineProbe.canConnect(port)
