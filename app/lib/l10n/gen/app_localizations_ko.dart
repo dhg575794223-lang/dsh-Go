@@ -16527,6 +16527,21 @@ class L10nKo extends L10n {
   }
 
   @override
+  String get hubEngineIdleStop => '백그라운드 자동 절전';
+
+  @override
+  String get hubEngineIdleStopDialogHint => '단위는 초(60초 = 1분). 0이면 백그라운드에서 자동으로 중지하지 않습니다. 최대 86400초.';
+
+  @override
+  String get hubEngineIdleStopHint => '앱을 백그라운드에 두고 실행 중인 작업이 없을 때 이 시간이 지나면 로컬 엔진을 중지합니다. 0이면 절전하지 않습니다.';
+
+  @override
+  String get hubEngineIdleStopInvalid => '0~86400 사이의 정수 초를 입력하세요';
+
+  @override
+  String get hubEngineIdleStopNever => '절전 안 함';
+
+  @override
   String get hubEngineStartup => '시작';
 
   @override

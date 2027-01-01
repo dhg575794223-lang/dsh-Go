@@ -119,6 +119,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
     @Volatile private var resetting = false
     /** Actual since the engine first became idle-in-background, for [IdleStopPolicy]; null = not idle. */
     @Volatile private var idleSince: Long? = null
+    /** Seconds to wait while idle in background before stopping; 0 keeps the engine up. */
+    @Volatile private var idleStopAfterSeconds: Int =
+        prefs.getInt(K_IDLE_STOP_SECONDS, IDLE_STOP_DEFAULT_SECONDS).coerceIn(0, IDLE_STOP_MAX_SECONDS)
     private val idleStopTick = Runnable { onIdleStopTick() }
     // A phone draft save may stage only within the ready runtime captured by its button press.
     // Independent of bundled-skill attachment grants; it never borrows their write permission.
@@ -1133,6 +1136,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
 
     // ── Safe mode / last known good (called by RuntimePlugin) ───────────────────────
 
+    /** Background idle-stop delay in seconds; 0 means never stop automatically. */
+    fun idleStopSeconds(): Int = idleStopAfterSeconds
+
+    fun setIdleStopSeconds(seconds: Int) {
+        val next = seconds.coerceIn(0, IDLE_STOP_MAX_SECONDS)
+        if (next == idleStopAfterSeconds) return
+        idleStopAfterSeconds = next
+        prefs.edit().putInt(K_IDLE_STOP_SECONDS, next).apply()
+        main.removeCallbacks(idleStopTick)
+        idleSince = null
+        onForegroundSignalsChanged()
+    }
+
     fun autoSafe(): Boolean = prefs.getBoolean(K_AUTO_SAFE, true)
 
     fun setAutoSafe(enabled: Boolean) {
@@ -1591,10 +1607,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
             idleSince = null
             return
         }
+        val graceMs = idleStopAfterSeconds * 1000L
+        if (graceMs <= 0L) {
+            idleSince = null
+            return
+        }
         if (idleSince == null) {
             val now = SystemClock.elapsedRealtime()
             idleSince = now
-            main.postDelayed(idleStopTick, IdleStopPolicy.GRACE_MS)
+            main.postDelayed(idleStopTick, graceMs)
         }
         // When already counting down, the pending tick keeps running; a change that is still
         // idle must not reset the countdown.
@@ -1618,10 +1639,16 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 idleSince = null
                 return
             }
-            val since = idleSince ?: SystemClock.elapsedRealtime().also { idleSince = it }
-            if (!IdleStopPolicy.shouldStop(since, SystemClock.elapsedRealtime())) {
+            val graceMs = idleStopAfterSeconds * 1000L
+            if (graceMs <= 0L) {
+                idleSince = null
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            val since = idleSince ?: now.also { idleSince = it }
+            if (!IdleStopPolicy.shouldStop(since, now, graceMs)) {
                 // Not yet; re-arm for the remaining time.
-                main.postDelayed(idleStopTick, IdleStopPolicy.GRACE_MS - (SystemClock.elapsedRealtime() - since))
+                main.postDelayed(idleStopTick, (graceMs - (now - since)).coerceAtLeast(0L))
                 return
             }
             idleSince = null
@@ -1696,6 +1723,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         private const val K_MAIN_FAILURE = "mainFailure"
         private const val K_MOVED = "movedAside"
         private const val K_AUTO_SAFE = "autoSafe"
+        private const val K_IDLE_STOP_SECONDS = "idleStopSeconds"
+        private const val IDLE_STOP_DEFAULT_SECONDS = 60
+        private const val IDLE_STOP_MAX_SECONDS = 86_400
         private const val K_WORKSPACE_RECOVERY = "workspaceRecovery"
         private const val K_SERVICE_RECOVERY = "serviceRecoveryOptions"
         private const val K_DIRECT_ENGINE = "directEngine"

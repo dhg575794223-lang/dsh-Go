@@ -16499,6 +16499,21 @@ class L10nJa extends L10n {
   }
 
   @override
+  String get hubEngineIdleStop => 'バックグラウンド自動スリープ';
+
+  @override
+  String get hubEngineIdleStopDialogHint => '単位は秒（60 秒 = 1 分）。0 でバックグラウンドでも自動停止しません。最大 86400 秒。';
+
+  @override
+  String get hubEngineIdleStopHint => 'アプリをバックグラウンドに置いてタスクがないとき、この時間だけ待ってからローカルエンジンを停止します。0 でスリープしません。';
+
+  @override
+  String get hubEngineIdleStopInvalid => '0〜86400 の整数の秒数を入力してください';
+
+  @override
+  String get hubEngineIdleStopNever => 'スリープしない';
+
+  @override
   String get hubEngineStartup => '起動';
 
   @override

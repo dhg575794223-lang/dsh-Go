@@ -30167,6 +30167,36 @@ abstract class L10n {
   /// **'{count} 个'**
   String hubValuePlugins(int count);
 
+  /// No description provided for @hubEngineIdleStop.
+  ///
+  /// In zh, this message translates to:
+  /// **'后台自动休眠'**
+  String get hubEngineIdleStop;
+
+  /// No description provided for @hubEngineIdleStopDialogHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'单位：秒（60 秒 = 1 分钟）。填 0 表示后台一直不休眠，最多 86400 秒。'**
+  String get hubEngineIdleStopDialogHint;
+
+  /// No description provided for @hubEngineIdleStopHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'切到后台且没有任务时，等待这么久再停止本机引擎；填 0 则不休眠。'**
+  String get hubEngineIdleStopHint;
+
+  /// No description provided for @hubEngineIdleStopInvalid.
+  ///
+  /// In zh, this message translates to:
+  /// **'请输入 0–86400 之间的整数秒'**
+  String get hubEngineIdleStopInvalid;
+
+  /// No description provided for @hubEngineIdleStopNever.
+  ///
+  /// In zh, this message translates to:
+  /// **'不休眠'**
+  String get hubEngineIdleStopNever;
+
   /// No description provided for @hubEngineStartup.
   ///
   /// In zh, this message translates to:

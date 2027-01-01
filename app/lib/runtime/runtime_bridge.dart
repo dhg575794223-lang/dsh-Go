@@ -767,6 +767,12 @@ class RuntimeBridge {
   Future<void> setDirectEngine(bool enabled) => _methods.invokeMethod<void>('setDirectEngine', {'enabled': enabled});
   Future<void> setTawcEngine(bool enabled) => _methods.invokeMethod<void>('setTawcEngine', {'enabled': enabled});
 
+  /// Background idle-stop delay in seconds; 0 keeps the local engine running.
+  Future<int> idleStopSeconds() async => await _methods.invokeMethod<int>('getIdleStopSeconds') ?? 60;
+
+  Future<void> setIdleStopSeconds(int seconds) =>
+      _methods.invokeMethod<void>('setIdleStopSeconds', {'seconds': seconds});
+
   /// Output around the last failure, tokens masked.
   Future<List<String>> failureLog() async => (await _methods.invokeListMethod<String>('failureLog')) ?? const [];
 

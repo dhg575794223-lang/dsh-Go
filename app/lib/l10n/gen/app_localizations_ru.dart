@@ -17977,6 +17977,21 @@ class L10nRu extends L10n {
   }
 
   @override
+  String get hubEngineIdleStop => 'Автосон в фоне';
+
+  @override
+  String get hubEngineIdleStopDialogHint => 'В секундах (60 с = 1 минута). 0 — не останавливать движок в фоне автоматически; максимум 86400.';
+
+  @override
+  String get hubEngineIdleStopHint => 'Когда приложение в фоне и нет активных задач, остановить локальный движок через это время; 0 — никогда не останавливать.';
+
+  @override
+  String get hubEngineIdleStopInvalid => 'Введите целое число секунд от 0 до 86400';
+
+  @override
+  String get hubEngineIdleStopNever => 'Не спать';
+
+  @override
   String get hubEngineStartup => 'Запуск';
 
   @override

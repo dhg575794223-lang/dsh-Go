@@ -204,6 +204,15 @@ class RuntimePlugin :
                 ensureController().stop()
                 result.success(null)
             }
+            "getIdleStopSeconds" -> result.success(ensureController().idleStopSeconds())
+            "setIdleStopSeconds" -> {
+                val seconds = call.argument<Int>("seconds")
+                if (seconds == null) result.error("idle_stop_invalid", "seconds must be an integer", null)
+                else {
+                    ensureController().setIdleStopSeconds(seconds)
+                    result.success(null)
+                }
+            }
             "getLogs" -> result.success(ensureController().recentLogs(call.argument<Int>("lines") ?: 500))
             "getLogSnapshot" -> result.success(ensureController().logSnapshot((call.argument<Int>("lines") ?: 300).coerceIn(0, 2000)))
             "reset" -> ensureController().reset(ResetKeep.fromWire(call.argument<List<String>>("keep").orEmpty())) { error ->

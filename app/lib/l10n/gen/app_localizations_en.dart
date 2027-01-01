@@ -17229,6 +17229,21 @@ class L10nEn extends L10n {
   }
 
   @override
+  String get hubEngineIdleStop => 'Auto-sleep in background';
+
+  @override
+  String get hubEngineIdleStopDialogHint => 'Seconds (60 s = 1 minute). 0 means never auto-sleep in the background; maximum 86400.';
+
+  @override
+  String get hubEngineIdleStopHint => 'When the app is in the background with no task running, stop the local engine after this long; 0 means never.';
+
+  @override
+  String get hubEngineIdleStopInvalid => 'Enter a whole number of seconds from 0 to 86400';
+
+  @override
+  String get hubEngineIdleStopNever => 'Never';
+
+  @override
   String get hubEngineStartup => 'Startup';
 
   @override

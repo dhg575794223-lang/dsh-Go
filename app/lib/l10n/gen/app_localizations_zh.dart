@@ -16465,6 +16465,21 @@ class L10nZh extends L10n {
   }
 
   @override
+  String get hubEngineIdleStop => '后台自动休眠';
+
+  @override
+  String get hubEngineIdleStopDialogHint => '单位：秒（60 秒 = 1 分钟）。填 0 表示后台一直不休眠，最多 86400 秒。';
+
+  @override
+  String get hubEngineIdleStopHint => '切到后台且没有任务时，等待这么久再停止本机引擎；填 0 则不休眠。';
+
+  @override
+  String get hubEngineIdleStopInvalid => '请输入 0–86400 之间的整数秒';
+
+  @override
+  String get hubEngineIdleStopNever => '不休眠';
+
+  @override
   String get hubEngineStartup => '启动';
 
   @override

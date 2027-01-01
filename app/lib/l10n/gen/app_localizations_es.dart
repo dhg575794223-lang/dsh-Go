@@ -17432,6 +17432,21 @@ class L10nEs extends L10n {
   }
 
   @override
+  String get hubEngineIdleStop => 'Suspensión automática en segundo plano';
+
+  @override
+  String get hubEngineIdleStopDialogHint => 'En segundos (60 s = 1 minuto). 0 significa que no se detenga automáticamente en segundo plano; máximo 86400.';
+
+  @override
+  String get hubEngineIdleStopHint => 'Con la app en segundo plano y sin tareas activas, detener el motor local tras este tiempo; 0 significa que nunca se suspenda.';
+
+  @override
+  String get hubEngineIdleStopInvalid => 'Introduce un número entero de segundos entre 0 y 86400';
+
+  @override
+  String get hubEngineIdleStopNever => 'No suspender';
+
+  @override
   String get hubEngineStartup => 'Inicio';
 
   @override
