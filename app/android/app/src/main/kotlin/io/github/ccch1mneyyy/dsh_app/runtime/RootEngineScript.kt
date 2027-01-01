@@ -196,9 +196,18 @@ object RootEngineScript {
         }
     }
 
-    /** `su -c` body that stops a known engine pid: TERM, then a deferred KILL, never blocking. */
+    /**
+     * `su -c` body that stops a known engine pid: TERM, then a deferred KILL, never blocking.
+     *
+     * HARD SAFETY GATE: `pid` must be a real, specific process (> 1). `kill -1` signals every
+     * process the caller may signal and `kill 0`/`kill -<n>` hit a process group — as root that
+     * would SIGKILL system_server, zygote, surfaceflinger, systemui… i.e. the whole phone. A
+     * missing/parse-failed pid file surfaces here as -1 (see [RootEngineDaemon.probe]'s sentinel);
+     * refuse anything <= 1 so a stale/missing pid can never turn into a device-wide kill.
+     */
     fun stopCommand(pid: Int): String =
-        "kill $pid 2>/dev/null || true; ( sleep 2; kill -9 $pid 2>/dev/null || true ) >/dev/null 2>&1 &"
+        if (pid <= 1) "true"
+        else "kill $pid 2>/dev/null || true; ( sleep 2; kill -9 $pid 2>/dev/null || true ) >/dev/null 2>&1 &"
 
     /**
      * `su -c` body that stops EVERY engine process rooted at [rootfs] except [keep], enforcing

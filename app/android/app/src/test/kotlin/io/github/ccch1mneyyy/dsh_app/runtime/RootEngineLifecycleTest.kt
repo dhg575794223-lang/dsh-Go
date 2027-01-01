@@ -124,6 +124,24 @@ class RootEngineLifecycleTest {
         assertTrue(cmd.contains("kill -9 4321"))
     }
 
+    // ---- The stop path must NEVER emit a broadcast/group/init kill (device-wide SIGKILL) -------
+
+    @Test fun stopCommandRefusesBroadcastAndInit() {
+        // -1 = every process the caller may signal; 0 = the caller's process group; 1 = init.
+        // `su -c 'kill -9 -1'` as root SIGKILLs system_server/zygote/surfaceflinger/systemui.
+        for (bad in listOf(-1, 0, 1, -4321)) {
+            val cmd = RootEngineScript.stopCommand(bad)
+            assertFalse("pid $bad must not produce a kill", cmd.contains("kill"))
+            assertEquals("pid $bad is a safe no-op", "true", cmd)
+        }
+    }
+
+    @Test fun stopCommandAcceptsRealPid() {
+        // The very first real pid (2) and a typical engine pid both flow through unchanged in shape.
+        assertTrue(RootEngineScript.stopCommand(2).contains("kill 2"))
+        assertTrue(RootEngineScript.stopCommand(20000).contains("kill -9 20000"))
+    }
+
     // ---- Single-instance guard: root sweep reaps the uid-0 engines the app-uid scan misses ----
 
     @Test fun sweepMatchesByInodeNotPathAlias() {

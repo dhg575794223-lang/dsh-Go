@@ -167,11 +167,19 @@ class DshProcess(
             return
         }
         launchDiagnostics.spawned()
-        // The engine pid is written by the launcher; read it once the su child returns.
+        // The engine pid is written by the launcher (`echo $! > pid`) after the detached job starts.
+        // `su` returning does not guarantee that write has landed, so poll briefly for the pid
+        // instead of reading once and possibly capturing null (which would leave enginePid unset and
+        // muddy the token-timeout failure path). Best-effort: the port still proves liveness.
         thread(name = "dsh-root-pid", isDaemon = true) {
             // su runs the script and returns when the detached `&` job is started.
             runCatching { spawned.waitFor() }
-            val pid = readPidFile()
+            val deadline = System.currentTimeMillis() + 3_000L
+            var pid = readPidFile()
+            while (pid == null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+                pid = readPidFile()
+            }
             if (pid != null) enginePid = pid
         }
         // Watch our launcher log for the token, then the port.
@@ -197,7 +205,11 @@ class DshProcess(
     /** Re-attach to an engine that is already running from an earlier app process. */
     fun attach(existing: RootEngineDaemon.Attached) {
         check(enginePid == null && waiter == null) { "already attached" }
-        enginePid = existing.pid
+        // Store the pid only when it is a real, killable process id. probe() yields -1 when the pid
+        // file is missing but the port answers; keeping that as enginePid would later feed `kill -1`
+        // to the stop path. With a null pid the engine is still treated as alive (engineAlive falls
+        // back to the port/waiter) but stop() will never signal -1; the port-death watcher handles it.
+        enginePid = existing.pid.takeIf { it > 1 }
         port = existing.port
         direct = false
         tawc = false
@@ -282,7 +294,12 @@ class DshProcess(
             Thread.sleep(200)
         }
         if (token == null) {
-            if (!stopping && enginePid != null) {
+            // Token never arrived within TOKEN_TIMEOUT_MS (3 min): the engine did not come up. Report
+            // the failure so the UI shows an error instead of spinning on "loading" forever. Do not
+            // gate this on enginePid: the pid file is written by a separate shell after `su` returns,
+            // so it can still be null on a race even though startup genuinely failed. Judge by "not
+            // stopping" and, where possible, the port.
+            if (!stopping) {
                 startupTokenTimedOut = true
                 failStart("no startup token received within ${TOKEN_TIMEOUT_MS / 1000}s")
             }
@@ -502,7 +519,11 @@ class DshProcess(
         startupSignal.countDown()
         if (expected) expectedExit = true
         if (stopper != null) return
-        val pid = enginePid ?: readPidFile()
+        // A pid <= 1 is never a real engine we may kill: -1/0 are broadcast/group signals and 1 is
+        // init. probe() can surface -1 when the pid file is missing; refuse to act on it so a stale
+        // state file can never become a device-wide `kill -1` (that would SIGKILL the whole phone).
+        val rawPid = enginePid ?: readPidFile()
+        val pid = rawPid?.takeIf { it > 1 }
         stopper = thread(name = "dsh-root-stop", isDaemon = true) {
             try {
                 if (pid != null && engineProcessAlive(pid)) {
@@ -510,6 +531,15 @@ class DshProcess(
                     // Wait for the engine to actually exit before clearing state.
                     val deadline = System.nanoTime() + 5_000_000_000L
                     while (engineProcessAlive(pid) && System.nanoTime() < deadline) Thread.sleep(100)
+                } else if (!engineAlive()) {
+                    // No live engine to kill: either no usable pid (the pid file was missing/cleared
+                    // but the port may still answer) or a pid whose process is already gone. Fall
+                    // back to the root-side inode sweep, which reaps every uid-0 engine rooted at
+                    // this rootfs (its descendants, or a pid-reused leftover) without needing the
+                    // pid. This keeps "task done → auto-stop" working instead of leaking a running
+                    // engine that only a cold start would clean up. Scoped to this rootfs's inode,
+                    // never a broadcast.
+                    runCatching { sweepRootStrays() }
                 }
             } finally {
                 killStrays()

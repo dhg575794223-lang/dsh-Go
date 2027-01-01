@@ -334,7 +334,15 @@ class RuntimeStatus {
     'launchFailureReason': launchFailureReason,
   };
 
-  bool get isRunning => phase == RuntimePhase.running && baseUrl != null && token != null;
+  /// The engine is up and has a usable launch token. An empty token (the native attach path can
+  /// report "" when it cannot recover the engine's printed token) would build `/?token=` and the
+  /// WebView would 401 → "can't connect to the engine". Treat empty as not-running so the UI shows
+  /// the engine page instead of a dead session frame.
+  bool get isRunning =>
+      phase == RuntimePhase.running &&
+      baseUrl != null &&
+      token != null &&
+      token!.isNotEmpty;
 
   /// The install stopped because what a reset kept could not go back (Kotlin
   /// `KeepFailed`); `install(dropKept: true)` gives it up and carries on.
