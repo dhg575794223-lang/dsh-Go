@@ -46,6 +46,8 @@
   "speechCallCueHint": "Un tono suave cuando una respuesta tarda en comenzar",
   "speechCallBackground": "Mantener llamada en segundo plano",
   "speechCallBackgroundHint": "Sigue hablando al cambiar de app o bloquear la pantalla; se corta si se desactiva o si el sistema restringe el segundo plano",
+  "speechCallLiveScreen": "Llamada con pantalla en vivo",
+  "speechCallLiveScreenHint": "Iniciar la pantalla en vivo también inicia una llamada; terminar cualquiera finaliza ambas",
   "speechLiveSection": "Subtítulos en vivo",
   "speechLiveName": "Reconocedor en streaming",
   "speechLiveSystemName": "Reconocedor del sistema (mandarín)",

@@ -29690,6 +29690,12 @@ class L10nZh extends L10n {
   String get speechCallBackgroundHint => '切到其他应用或锁屏时继续通话；关闭后或系统收回后台权限时会结束';
 
   @override
+  String get speechCallLiveScreen => '看屏时联动语音通话';
+
+  @override
+  String get speechCallLiveScreenHint => '点开看屏时自动开始语音通话，关闭通话或看屏时两边一起结束';
+
+  @override
   String get speechLiveSection => '实时字幕';
 
   @override

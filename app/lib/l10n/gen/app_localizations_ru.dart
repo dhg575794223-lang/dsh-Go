@@ -32419,6 +32419,12 @@ class L10nRu extends L10n {
       'Продолжать звонок при переключении приложений или блокировке экрана; завершится при отключении или ограничении системой';
 
   @override
+  String get speechCallLiveScreen => 'Голосовой звонок с показом экрана';
+
+  @override
+  String get speechCallLiveScreenHint => 'Запуск показа экрана запускает звонок; завершение любого из них завершает оба';
+
+  @override
   String get speechLiveSection => 'Живые субтитры';
 
   @override

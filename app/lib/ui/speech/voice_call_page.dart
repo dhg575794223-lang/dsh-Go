@@ -59,6 +59,38 @@ import 'call/call_transcript.dart';
 import 'call/call_visuals.dart';
 import 'speech_ui.dart';
 
+/// A call page is open (any caller). The live-screen link uses this to avoid
+/// stacking a second call over one the person opened themselves.
+final voiceCallOpenProvider = NotifierProvider<VoiceCallOpen, bool>(VoiceCallOpen.new);
+
+class VoiceCallOpen extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void set(bool open) => state = open;
+}
+
+/// Whether the open call was started by the live-screen link; ending that
+/// call then also stops screen sharing.
+final liveScreenCallLinkedProvider = NotifierProvider<LiveScreenCallLinked, bool>(LiveScreenCallLinked.new);
+
+class LiveScreenCallLinked extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void set(bool linked) => state = linked;
+}
+
+/// Lets the live-screen link end the open call from outside its page.
+final voiceCallDismissProvider = NotifierProvider<VoiceCallDismiss, VoidCallback?>(VoiceCallDismiss.new);
+
+class VoiceCallDismiss extends Notifier<VoidCallback?> {
+  @override
+  VoidCallback? build() => null;
+
+  void set(VoidCallback? dismiss) => state = dismiss;
+}
+
 /// Opens a call with the main chat's conversation. [session] gives its id,
 /// creating it for a new chat; [title] heads the page.
 Future<void> openChatCall(
@@ -80,25 +112,30 @@ Future<void> openVoiceCall(
 }) async {
   final container = ProviderScope.containerOf(context, listen: false);
   container.read(readAloudProvider.notifier).stop();
-  await Navigator.of(context).push(
-    PageRouteBuilder<void>(
-      opaque: true,
-      fullscreenDialog: true,
-      transitionDuration: AppMotion.of(context, const Duration(milliseconds: 520)),
-      reverseTransitionDuration: AppMotion.of(context, AppMotion.collapse),
-      pageBuilder: (_, _, _) => VoiceCallPage(title: title, conversation: conversation, backdrop: backdrop),
-      transitionsBuilder: (_, animation, _, child) {
-        final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
-        // Opening: the page rises out of the dark.
-        return FadeTransition(
-          opacity: curve,
-          child: ScaleTransition(scale: Tween(begin: 1.06, end: 1.0).animate(curve), child: child),
-        );
-      },
-    ),
-  );
-  // Off the call: its conversation is no longer the one being heard (ChatCallConversation set it).
-  container.read(callChatProvider.notifier).set(null);
+  container.read(voiceCallOpenProvider.notifier).set(true);
+  try {
+    await Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        opaque: true,
+        fullscreenDialog: true,
+        transitionDuration: AppMotion.of(context, const Duration(milliseconds: 520)),
+        reverseTransitionDuration: AppMotion.of(context, AppMotion.collapse),
+        pageBuilder: (_, _, _) => VoiceCallPage(title: title, conversation: conversation, backdrop: backdrop),
+        transitionsBuilder: (_, animation, _, child) {
+          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
+          // Opening: the page rises out of the dark.
+          return FadeTransition(
+            opacity: curve,
+            child: ScaleTransition(scale: Tween(begin: 1.06, end: 1.0).animate(curve), child: child),
+          );
+        },
+      ),
+    );
+  } finally {
+    container.read(voiceCallOpenProvider.notifier).set(false);
+    // Off the call: its conversation is no longer the one being heard (ChatCallConversation set it).
+    container.read(callChatProvider.notifier).set(null);
+  }
 }
 
 class VoiceCallPage extends ConsumerStatefulWidget {
@@ -225,6 +262,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
     ref.listenManual(cloudAsrProvider, (_, _) => unawaited(_call.refreshRecognizer()));
     ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
     ref.listenManual(callSettingsProvider.select((s) => s.background), (_, on) => unawaited(_call.setBackground(on)));
+    ref.read(voiceCallDismissProvider.notifier).set(() {
+      if (mounted && _call.phase != CallPhase.ended) _call.hangUp();
+    });
     // Felt only: the call's sounds are the microphone's own, as it opens and closes (_arrived).
     Feel.haptic(Haptic.press);
     _enter.forward();

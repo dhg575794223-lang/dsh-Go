@@ -31518,6 +31518,12 @@ class L10nEs extends L10n {
       'Sigue hablando al cambiar de app o bloquear la pantalla; se corta si se desactiva o si el sistema restringe el segundo plano';
 
   @override
+  String get speechCallLiveScreen => 'Llamada con pantalla en vivo';
+
+  @override
+  String get speechCallLiveScreenHint => 'Iniciar la pantalla en vivo también inicia una llamada; terminar cualquiera finaliza ambas';
+
+  @override
   String get speechLiveSection => 'Subtítulos en vivo';
 
   @override

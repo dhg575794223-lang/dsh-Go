@@ -225,6 +225,13 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
           title: l10n.speechCallSection,
           footer: Text(l10n.speechCallFooter),
           children: [
+            SettingsSwitchTile(
+              key: const ValueKey('speech-call-live-screen'),
+              title: l10n.speechCallLiveScreen,
+              subtitle: l10n.speechCallLiveScreenHint,
+              value: call.liveScreenCall,
+              onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(liveScreenCall: on))),
+            ),
             SettingsTile(
               key: const ValueKey('speech-call-backdrop'),
               title: l10n.speechBackdropTitle,

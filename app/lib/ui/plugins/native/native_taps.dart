@@ -34,6 +34,7 @@ import '../../../state/composer_insert.dart';
 import '../../../state/hosts_state.dart';
 import '../../../state/root_state.dart';
 import '../../../state/sessions_state.dart';
+import '../../../speech/speech_settings.dart';
 import '../../../ui_config/ui_config_model.dart';
 import '../../features/all_features_page.dart' show dshWebOpenerProvider;
 import '../../common/app_dialog.dart';
@@ -45,6 +46,7 @@ import '../../session/session_artifacts.dart' show SessionArtifactsPage;
 import '../../session/session_detail_page.dart' show SessionDetailPage, SessionTab;
 import '../../settings/index/settings_pages.dart' show SettingsIndex, settingsPageForLink;
 import '../../settings/settings_screen.dart';
+import '../../speech/voice_call_page.dart';
 import '../../terminal/terminal_open.dart' show openRootTerminal, openTerminal;
 import '../canvas/canvas_view.dart' show openNativeCanvasScreen;
 import 'native_panel.dart';
@@ -229,6 +231,86 @@ String _backendOf(DshGoScope scope, NativeComposerHost? composer) {
 
 bool _isExternalSessionId(String? id) => id != null && id.startsWith('ext:');
 
+/// The local live-screen plugin contributes these controls; the app links its
+/// live-screen start/stop to the built-in voice call (disable in voice settings).
+const _liveScreenPlugin = 'local-live-screen';
+
+bool _isLiveScreenStart(String package, NativeSurface surface, String id, String? action) =>
+    package == _liveScreenPlugin &&
+    ((surface == NativeSurface.composerActions && id == 'live-start') ||
+        (surface == NativeSurface.panel && id == 'live' && action == 'start'));
+
+bool _isLiveScreenStop(String package, NativeSurface surface, String id, String? action) =>
+    package == _liveScreenPlugin &&
+    ((surface == NativeSurface.composerActions && id == 'live-stop') ||
+        (surface == NativeSurface.panel && id == 'live' && action == 'stop'));
+
+/// Starting live screen opens a voice call for the same conversation when the
+/// setting is on; ending that call (or tapping stop screen) stops both.
+void _maybeLinkLiveScreenVoiceCall(
+  BuildContext context,
+  WidgetRef ref, {
+  required String package,
+  required NativeSurface surface,
+  required String id,
+  required String? action,
+  required DshGoScope scope,
+  required NativeComposerHost? composer,
+}) {
+  final start = _isLiveScreenStart(package, surface, id, action);
+  final stop = _isLiveScreenStop(package, surface, id, action);
+  if (!start && !stop) return;
+  if (stop) {
+    if (ref.read(liveScreenCallLinkedProvider)) {
+      ref.read(liveScreenCallLinkedProvider.notifier).set(false);
+      ref.read(voiceCallDismissProvider)?.call();
+    }
+    return;
+  }
+  if (!ref.read(callSettingsProvider).liveScreenCall) return;
+  if (ref.read(voiceCallOpenProvider)) return;
+  final container = ProviderScope.containerOf(context, listen: false);
+  final session = scope.sessionId ?? composer?.sessionId ?? container.read(currentSessionProvider);
+  final listed = session == null ? null : container.read(chatProvider(session)).title;
+  final title = listed != null && listed.trim().isNotEmpty ? listed.trim() : appL10n.commonNewChat;
+  var pinned = session;
+  container.read(liveScreenCallLinkedProvider.notifier).set(true);
+  unawaited(
+    openChatCall(
+      context,
+      title: title,
+      session: () async {
+        if (pinned != null) return pinned;
+        if (container.read(currentSessionProvider) != null) return null;
+        try {
+          final created = await container.read(sessionsProvider.notifier).create();
+          pinned = created;
+          container.read(currentSessionProvider.notifier).select(created);
+          return created;
+        } catch (_) {
+          return null;
+        }
+      },
+    ).whenComplete(() {
+      final linked = container.read(liveScreenCallLinkedProvider);
+      container.read(liveScreenCallLinkedProvider.notifier).set(false);
+      if (linked && context.mounted) {
+        unawaited(
+          runNativeTap(
+            context,
+            ref,
+            package: _liveScreenPlugin,
+            surface: NativeSurface.composerActions,
+            id: 'live-stop',
+            scope: scope,
+            userGesture: false,
+          ).then<void>((_) {}),
+        );
+      }
+    }),
+  );
+}
+
 /// A tap on [action] (a capsule, menu item, or v1.5 action). [message] / [diff]
 /// travel only to plugins that declared the corresponding `wants`.
 Future<void> runNativeAction(
@@ -383,6 +465,19 @@ Future<bool> runNativeTap(
   final guard = _NativeInvokeGuard(ref, package, client, target, stillCurrent);
   if (!guard.current) return false;
   final owner = Object();
+
+  if (userGesture && nativeTapIsFresh(tappedAt, clock())) {
+    _maybeLinkLiveScreenVoiceCall(
+      context,
+      ref,
+      package: package,
+      surface: surface,
+      id: id,
+      action: action,
+      scope: scope,
+      composer: composer,
+    );
+  }
 
   // What may travel with this tap, after asking once.
   final wants = switch (surface) {

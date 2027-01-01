@@ -54317,6 +54317,10 @@ abstract class L10n {
   /// **'切到其他应用或锁屏时继续通话；关闭后或系统收回后台权限时会结束'**
   String get speechCallBackgroundHint;
 
+  String get speechCallLiveScreen;
+
+  String get speechCallLiveScreenHint;
+
   /// No description provided for @speechLiveSection.
   ///
   /// In zh, this message translates to:

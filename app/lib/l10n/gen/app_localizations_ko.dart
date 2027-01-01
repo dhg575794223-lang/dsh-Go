@@ -29838,6 +29838,12 @@ class L10nKo extends L10n {
   String get speechCallBackgroundHint => '다른 앱으로 전환하거나 화면을 잠가도 통화를 유지해요. 끄거나 시스템이 백그라운드 권한을 회수하면 통화가 종료돼요';
 
   @override
+  String get speechCallLiveScreen => '화면 보기와 음성 통화 연동';
+
+  @override
+  String get speechCallLiveScreenHint => '화면 보기를 시작하면 음성 통화도 시작되고, 둘 중 하나를 끝내면 모두 끝납니다';
+
+  @override
   String get speechLiveSection => '실시간 자막';
 
   @override

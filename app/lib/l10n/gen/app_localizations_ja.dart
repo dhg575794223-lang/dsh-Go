@@ -29786,6 +29786,12 @@ class L10nJa extends L10n {
   String get speechCallBackgroundHint => 'ほかのアプリへ切り替えたり画面をロックしたりしても通話を継続します。オフにするかシステムに制限されると終了します';
 
   @override
+  String get speechCallLiveScreen => 'ライブ画面と音声通話を連動';
+
+  @override
+  String get speechCallLiveScreenHint => 'ライブ画面を開始すると音声通話も開始し、どちらかを終了すると両方終了します';
+
+  @override
   String get speechLiveSection => 'リアルタイム字幕';
 
   @override

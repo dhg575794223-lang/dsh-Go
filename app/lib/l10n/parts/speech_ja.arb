@@ -46,6 +46,8 @@
   "speechCallCueHint": "回答までに少し時間がかかるとき、考え中であることを小さな音で知らせます",
   "speechCallBackground": "バックグラウンドで通話を維持",
   "speechCallBackgroundHint": "ほかのアプリへ切り替えたり画面をロックしたりしても通話を継続します。オフにするかシステムに制限されると終了します",
+  "speechCallLiveScreen": "ライブ画面と音声通話を連動",
+  "speechCallLiveScreenHint": "ライブ画面を開始すると音声通話も開始し、どちらかを終了すると両方終了します",
   "speechLiveSection": "リアルタイム字幕",
   "speechLiveName": "ストリーミング認識モデル",
   "speechLiveSystemName": "システム認識（中国語・普通話）",

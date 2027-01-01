@@ -31136,6 +31136,12 @@ class L10nEn extends L10n {
       'Keep talking when switching apps or locking the screen; ends if turned off or restricted by the system';
 
   @override
+  String get speechCallLiveScreen => 'Voice call with live screen';
+
+  @override
+  String get speechCallLiveScreenHint => 'Starting live screen also starts a voice call; ending either one ends both';
+
+  @override
   String get speechLiveSection => 'Live captions';
 
   @override
