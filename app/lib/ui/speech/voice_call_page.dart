@@ -65,8 +65,47 @@ import 'speech_ui.dart';
 
 /// A chat screen lends its normal call start (session creation, pending new-chat
 /// choices, dictation release) so the live-screen link follows the same path.
-typedef LiveScreenCallStart = Future<void> Function();
+typedef LiveScreenCallStart = Future<void> Function(int token);
 typedef LiveScreenCallEntry = ({Object owner, String? Function() sessionId, LiveScreenCallStart start});
+
+int _liveScreenCallSerial = 0;
+
+/// One start in flight (pending), identified so a stop or a newer start can
+/// invalidate it without touching an unrelated call.
+class LiveScreenCallClaim extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  int claim() {
+    final token = ++_liveScreenCallSerial;
+    state = token;
+    return token;
+  }
+
+  void release(int token) {
+    if (state == token) state = 0;
+  }
+
+  void cancel() => state = 0;
+}
+
+final liveScreenCallClaimProvider = NotifierProvider<LiveScreenCallClaim, int>(LiveScreenCallClaim.new);
+
+/// The token owning the open linked call; clears only its own call.
+class LiveScreenCallOwner extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void set(int token) => state = token;
+
+  void clear(int token) {
+    if (state == token) state = 0;
+  }
+
+  void reset() => state = 0;
+}
+
+final liveScreenCallOwnerProvider = NotifierProvider<LiveScreenCallOwner, int>(LiveScreenCallOwner.new);
 
 final liveScreenCallStarterProvider = NotifierProvider<LiveScreenCallStarter, List<LiveScreenCallEntry>>(
   LiveScreenCallStarter.new,
@@ -198,6 +237,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
   ProviderSubscription<NativeSurfaceState>? _screenWatch;
   Timer? _screenWatchdog;
   bool _sawLiveScreenOn = false;
+  int _liveScreenOffCount = 0;
 
   // Her, when she is the backdrop.
   final _stage = CompanionStageController();
@@ -573,12 +613,18 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
     if (text is! String) return;
     if (_liveScreenOnText(text)) {
       _sawLiveScreenOn = true;
+      _liveScreenOffCount = 0;
       _screenWatchdog?.cancel();
       _screenWatchdog = null;
       return;
     }
     if (_sawLiveScreenOn && _liveScreenOffText(text) && ref.read(liveScreenCallLinkedProvider)) {
-      _call.hangUp();
+      // The plugin reports a failed status poll as off; one dropped poll must
+      // not end a healthy call. Two in a row (about 4 s) is a real stop.
+      _liveScreenOffCount++;
+      if (_liveScreenOffCount >= 2) _call.hangUp();
+    } else {
+      _liveScreenOffCount = 0;
     }
   }
 

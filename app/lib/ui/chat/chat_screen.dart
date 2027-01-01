@@ -1816,29 +1816,39 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   /// Starts a call for the live-screen link, through the same flow as the
   /// header's 语音通话 key (session creation, pending choices, dictation release).
-  Future<void> _startLinkedCall() async {
+  Future<void> _startLinkedCall(int token) async {
     final scope = _draftScope;
     final container = ProviderScope.containerOf(context, listen: false);
     var opened = false;
     await _startCall(
       () => mounted && identical(_draftScope, scope),
-      stillWanted: () => container.read(liveScreenCallLinkedProvider),
+      stillWanted: () =>
+          container.read(liveScreenCallClaimProvider) == token &&
+          !container.read(voiceCallOpenProvider),
       onStart: (call) {
         opened = true;
-        unawaited(call.whenComplete(() => _afterLinkedCall(container)));
+        if (container.read(liveScreenCallClaimProvider) == token) {
+          container.read(liveScreenCallClaimProvider.notifier).release(token);
+          container.read(liveScreenCallOwnerProvider.notifier).set(token);
+          container.read(liveScreenCallLinkedProvider.notifier).set(true);
+          unawaited(call.whenComplete(() => _afterLinkedCall(container, token)));
+        }
       },
     );
     if (!opened) {
-      container.read(liveScreenCallLinkedProvider.notifier).set(false);
+      container.read(liveScreenCallClaimProvider.notifier).release(token);
     }
   }
 
   /// The linked call closed: stop screen sharing too, unless the person already
   /// stopped the screen (the stop hook cleared the link before ending the call).
-  Future<void> _afterLinkedCall(ProviderContainer container) async {
-    final linked = container.read(liveScreenCallLinkedProvider);
-    container.read(liveScreenCallLinkedProvider.notifier).set(false);
-    if (!linked || !mounted) return;
+  Future<void> _afterLinkedCall(ProviderContainer container, int token) async {
+    final owned = container.read(liveScreenCallOwnerProvider) == token;
+    if (owned) {
+      container.read(liveScreenCallOwnerProvider.notifier).clear(token);
+      container.read(liveScreenCallLinkedProvider.notifier).set(false);
+    }
+    if (!owned || !mounted) return;
     try {
       await runNativeTap(
         context,

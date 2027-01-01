@@ -260,37 +260,39 @@ Future<void> _maybeLinkLiveScreenVoiceCall(
   final stop = _isLiveScreenStop(package, surface, id, action);
   if (!start && !stop) return;
   if (stop) {
-    if (ref.read(liveScreenCallLinkedProvider)) {
-      ref.read(liveScreenCallLinkedProvider.notifier).set(false);
-      ref.read(voiceCallDismissProvider)?.call();
+    final container = ProviderScope.containerOf(context, listen: false);
+    container.read(liveScreenCallClaimProvider.notifier).cancel();
+    if (container.read(liveScreenCallLinkedProvider)) {
+      container.read(liveScreenCallLinkedProvider.notifier).set(false);
+      container.read(liveScreenCallOwnerProvider.notifier).reset();
+      container.read(voiceCallDismissProvider)?.call();
     }
     return;
   }
   final container = ProviderScope.containerOf(context, listen: false);
+  if (container.read(liveScreenCallClaimProvider) != 0) return;
   if (container.read(liveScreenCallLinkedProvider)) return;
   if (container.read(voiceCallOpenProvider)) return;
-  // Claim the link before the first await, so a stop or a second start during
-  // settings loading cannot be missed or stack a second call.
-  container.read(liveScreenCallLinkedProvider.notifier).set(true);
-  void unlink() => container.read(liveScreenCallLinkedProvider.notifier).set(false);
+  final token = container.read(liveScreenCallClaimProvider.notifier).claim();
+  void release() => container.read(liveScreenCallClaimProvider.notifier).release(token);
   final settings = await container.read(callSettingsProvider.notifier).ready();
   if (!context.mounted || !ref.context.mounted) {
-    unlink();
+    release();
     return;
   }
-  // A stop during the load cleared the claim: do not start a call afterwards.
-  if (!container.read(liveScreenCallLinkedProvider)) return;
+  // A stop or a newer start invalidated this claim while settings loaded.
+  if (container.read(liveScreenCallClaimProvider) != token) return;
   if (!settings.liveScreenCall) {
-    unlink();
+    release();
     return;
   }
   if (container.read(voiceCallOpenProvider)) {
-    unlink();
+    release();
     return;
   }
   final starters = container.read(liveScreenCallStarterProvider);
   if (starters.isEmpty) {
-    unlink();
+    release();
     return;
   }
   final session = scope.sessionId;
@@ -298,11 +300,11 @@ Future<void> _maybeLinkLiveScreenVoiceCall(
   if (session != null) {
     candidates = [for (final starter in starters) if (starter.sessionId() == session) starter];
     if (candidates.isEmpty) {
-      unlink();
+      release();
       return;
     }
   }
-  unawaited(candidates.last.start());
+  unawaited(candidates.last.start(token));
 }
 
 /// A tap on [action] (a capsule, menu item, or v1.5 action). [message] / [diff]
