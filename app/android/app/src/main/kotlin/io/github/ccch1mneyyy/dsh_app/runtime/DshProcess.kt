@@ -160,6 +160,13 @@ class DshProcess(
             return
         }
         onLaunchMethod?.invoke(false)
+        // The new engine writes its own token into root-engine.log. Clear the previous run's
+        // log and token *before* starting su: the watcher below reads that log from offset 0,
+        // and if it runs before the shell's `: > root-engine.log`, it would latch onto the old
+        // engine's token and report it for this fresh engine (front end 401 / “没能连上引擎”).
+        // The state directory is app-owned, so unlinking these root-written files is allowed.
+        runCatching { stateFiles.log.delete() }
+        runCatching { stateFiles.token.delete() }
         val spawned = try {
             RootProcess.startSu(su)
         } catch (e: Exception) {
