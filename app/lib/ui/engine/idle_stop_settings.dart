@@ -70,9 +70,9 @@ class _EngineIdleStopSettingsState extends ConsumerState<EngineIdleStopSettings>
       subtitle: l10n.hubEngineIdleStopHint,
       value: seconds == null
           ? null
-          : seconds == 0
-          ? l10n.hubEngineIdleStopNever
-          : l10n.engineFieldSeconds('$seconds'),
+          : Text(
+              seconds == 0 ? l10n.hubEngineIdleStopNever : l10n.engineFieldSeconds('$seconds'),
+            ),
       onTap: seconds == null || _saving ? null : () => _edit(seconds),
     );
   }
