@@ -65,7 +65,7 @@ import 'speech_ui.dart';
 
 /// A chat screen lends its normal call start (session creation, pending new-chat
 /// choices, dictation release) so the live-screen link follows the same path.
-typedef LiveScreenCallStart = Future<void> Function(int token);
+typedef LiveScreenCallStart = Future<void> Function(int token, String? session);
 typedef LiveScreenCallEntry = ({Object owner, String? Function() sessionId, LiveScreenCallStart start});
 
 int _liveScreenCallSerial = 0;
@@ -179,6 +179,8 @@ Future<void> openVoiceCall(
   CallBackdrop? backdrop,
 }) async {
   final container = ProviderScope.containerOf(context, listen: false);
+  // One call at a time; a second tap during opening must not stack routes.
+  if (container.read(voiceCallOpenProvider)) return;
   container.read(readAloudProvider.notifier).stop();
   container.read(voiceCallOpenProvider.notifier).set(true);
   try {
@@ -237,7 +239,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
   ProviderSubscription<NativeSurfaceState>? _screenWatch;
   Timer? _screenWatchdog;
   bool _sawLiveScreenOn = false;
-  int _liveScreenOffCount = 0;
+  DateTime? _liveScreenOffSince;
 
   // Her, when she is the backdrop.
   final _stage = CompanionStageController();
@@ -613,18 +615,19 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
     if (text is! String) return;
     if (_liveScreenOnText(text)) {
       _sawLiveScreenOn = true;
-      _liveScreenOffCount = 0;
+      _liveScreenOffSince = null;
       _screenWatchdog?.cancel();
       _screenWatchdog = null;
       return;
     }
     if (_sawLiveScreenOn && _liveScreenOffText(text) && ref.read(liveScreenCallLinkedProvider)) {
       // The plugin reports a failed status poll as off; one dropped poll must
-      // not end a healthy call. Two in a row (about 4 s) is a real stop.
-      _liveScreenOffCount++;
-      if (_liveScreenOffCount >= 2) _call.hangUp();
+      // not end a healthy call. Only a stop still reported after 4 s is real.
+      final now = DateTime.now();
+      final since = _liveScreenOffSince ??= now;
+      if (now.difference(since) >= const Duration(seconds: 4)) _call.hangUp();
     } else {
-      _liveScreenOffCount = 0;
+      _liveScreenOffSince = null;
     }
   }
 

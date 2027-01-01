@@ -1769,6 +1769,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     bool Function() ownsDraft, {
     void Function(Future<void> call)? onStart,
     bool Function()? stillWanted,
+    String? sessionOverride,
   }) async {
     final host = ref.read(activeHostProvider);
     // Dictation gives the microphone back first (what it heard so far goes, as on a draft switch).
@@ -1779,7 +1780,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         (stillWanted != null && !stillWanted())) {
       return;
     }
-    final sessionId = ref.read(currentSessionProvider);
+    final sessionId = sessionOverride ?? ref.read(currentSessionProvider);
     final listed = sessionId == null ? null : ref.read(chatProvider(sessionId)).title;
     final title = listed != null && listed.trim().isNotEmpty ? chatTitleShown(listed.trim()) : appL10n.commonNewChat;
     // The call stays with the conversation it began in, whatever is opened meanwhile.
@@ -1815,27 +1816,33 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   /// Starts a call for the live-screen link, through the same flow as the
   /// header's 语音通话 key (session creation, pending choices, dictation release).
-  Future<void> _startLinkedCall(int token) async {
+  Future<void> _startLinkedCall(int token, String? targetSession) async {
     final scope = _draftScope;
     final container = ProviderScope.containerOf(context, listen: false);
     var opened = false;
-    await _startCall(
-      () => mounted && identical(_draftScope, scope),
-      stillWanted: () =>
-          container.read(liveScreenCallClaimProvider) == token &&
-          !container.read(voiceCallOpenProvider),
-      onStart: (call) {
-        opened = true;
-        if (container.read(liveScreenCallClaimProvider) == token) {
-          container.read(liveScreenCallClaimProvider.notifier).release(token);
-          container.read(liveScreenCallOwnerProvider.notifier).set(token);
-          container.read(liveScreenCallLinkedProvider.notifier).set(true);
-          unawaited(call.whenComplete(() => _afterLinkedCall(container, token)));
-        }
-      },
-    );
-    if (!opened) {
-      container.read(liveScreenCallClaimProvider.notifier).release(token);
+    try {
+      await _startCall(
+        () => mounted && identical(_draftScope, scope),
+        sessionOverride: targetSession,
+        stillWanted: () =>
+            container.read(liveScreenCallClaimProvider) == token &&
+            !container.read(voiceCallOpenProvider),
+        onStart: (call) {
+          opened = true;
+          if (container.read(liveScreenCallClaimProvider) == token) {
+            container.read(liveScreenCallClaimProvider.notifier).release(token);
+            container.read(liveScreenCallOwnerProvider.notifier).set(token);
+            container.read(liveScreenCallLinkedProvider.notifier).set(true);
+            unawaited(call.whenComplete(() => _afterLinkedCall(container, token)));
+          }
+        },
+      );
+    } catch (_) {
+      // The screen sharing itself stays running; only the call link is dropped.
+    } finally {
+      if (!opened) {
+        container.read(liveScreenCallClaimProvider.notifier).release(token);
+      }
     }
   }
 

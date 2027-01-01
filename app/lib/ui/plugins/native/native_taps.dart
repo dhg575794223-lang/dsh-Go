@@ -338,6 +338,8 @@ Future<void> _maybeLinkLiveScreenVoiceCall(
       container.read(liveScreenCallLinkedProvider.notifier).set(false);
       container.read(liveScreenCallOwnerProvider.notifier).reset();
       container.read(voiceCallDismissProvider)?.call();
+      // Safety net: stop the daemon even if this tap's own invoke fails.
+      unawaited(stopLiveScreenForLink(container));
     }
     return;
   }
@@ -366,13 +368,16 @@ Future<void> _maybeLinkLiveScreenVoiceCall(
   final session = scope.sessionId;
   var candidates = starters;
   if (session != null) {
-    candidates = [for (final starter in starters) if (starter.sessionId() == session) starter];
+    final matching = [for (final starter in starters) if (starter.sessionId() == session) starter];
+    if (matching.isNotEmpty) candidates = matching;
   } else {
     final fresh = [for (final starter in starters) if (starter.sessionId() == null) starter];
     if (fresh.isNotEmpty) candidates = fresh;
   }
   if (candidates.isNotEmpty) {
-    unawaited(candidates.last.start(token));
+    // A chat page can open a call for an explicit session too, reusing its
+    // owed setups and releasing its own dictation.
+    unawaited(candidates.last.start(token, session));
     return;
   }
   _startFallbackLinkedCall(context, container, token, session);
