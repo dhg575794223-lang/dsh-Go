@@ -587,16 +587,16 @@ class DshProcess(
                     // Wait for the engine to actually exit before clearing state.
                     val deadline = System.nanoTime() + 5_000_000_000L
                     while (engineProcessAlive(pid) && System.nanoTime() < deadline) Thread.sleep(100)
-                } else if (!engineAlive()) {
-                    // No live engine to kill: either no usable pid (the pid file was missing/cleared
-                    // but the port may still answer) or a pid whose process is already gone. Fall
-                    // back to the root-side inode sweep, which reaps every uid-0 engine rooted at
-                    // this rootfs (its descendants, or a pid-reused leftover) without needing the
-                    // pid. This keeps "task done → auto-stop" working instead of leaking a running
-                    // engine that only a cold start would clean up. Scoped to this rootfs's inode,
-                    // never a broadcast.
-                    runCatching { sweepRootStrays() }
                 }
+                // ALWAYS run the root-side inode sweep, whether or not a usable pid was known. The
+                // app-uid killStrays() below is blind to the uid-0 engine, so this sweep is the ONLY
+                // thing that reaps a root engine whose pid we lost. Skipping it when `pid == null` but
+                // a monitor `waiter` still reported "alive" was the restart pileup: the old engine
+                // survived holding 3080/3081/…, the next start crash-looped on EADDRINUSE
+                // ("重启引擎后连不上"), and successive restarts piled engines at climbing ports. The
+                // sweep matches by rootfs st_dev:st_ino (never a broadcast) and breaks instantly when
+                // nothing is listening, so it is cheap when there is nothing to reap.
+                runCatching { sweepRootStrays() }
             } finally {
                 killStrays()
                 daemon.clearState()
