@@ -330,6 +330,12 @@ class DshProcess(
         val readyDeadline = System.currentTimeMillis() + 90_000
         var delayMs = 20L
         var offset = initialOffset
+        // A single dead reading must not end a start: on restart the pid file / enginePid can still
+        // be the previous (now-dead) engine for a few ms, and canConnect can blip right as the fresh
+        // engine reaches `listen`. Count *consecutive* fully-dead observations and only fail once the
+        // engine has been provably gone (every signal dead) for a sustained ~1s — a genuinely dead
+        // engine stays dead; a transient race does not.
+        var deadStreak = 0
         while (System.currentTimeMillis() < readyDeadline && !stopping) {
             offset = pumpNewLogLines(stateFiles.log, offset)
             printedPort()?.let { if (it != livePort) { livePort = it; base = "http://127.0.0.1:$livePort" } }
@@ -338,9 +344,23 @@ class DshProcess(
                 listener.onReady(this, base, token)
                 break
             }
-            if (!engineAlive()) {
-                failStart("root engine exited before accepting connections on port $livePort")
-                return false
+            // Alive if ANY signal says so: the tracked pid, the pid file (may be fresher than enginePid
+            // during the pid-poll window), or the port. A stale enginePid from the prior retry must not
+            // by itself declare the fresh engine dead.
+            val engineUp = engineAlive() ||
+                (readPidFile()?.takeIf { it > 1 }?.let { engineProcessAlive(it) } == true) ||
+                canConnect(livePort)
+            if (engineUp) {
+                deadStreak = 0
+            } else {
+                deadStreak++
+                if (deadStreak == 1) {
+                    listener.onLog("[dsh-app] engine not yet reachable on port $livePort (pid ${enginePid ?: readPidFile()}); waiting", "system")
+                }
+                if (deadStreak >= DEAD_STREAK_LIMIT) {
+                    failStart("root engine exited before accepting connections on port $livePort")
+                    return false
+                }
             }
             Thread.sleep(delayMs)
             delayMs = when { delayMs < 50L -> 50L; delayMs < 100L -> 100L; else -> 250L }
@@ -719,6 +739,9 @@ class DshProcess(
         private const val TOKEN_TIMEOUT_MS = 180_000L
         // How long a re-attach waits for the token file to be flushed before reporting ready without it.
         private const val TOKEN_BACKING_READ_MS = 5_000L
+        // Consecutive fully-dead ready-loop iterations (~1–1.5s at the growing backoff) before a start
+        // is declared failed. One blip must not kill a healthy engine during the restart race.
+        private const val DEAD_STREAK_LIMIT = 8
         private val TOKEN_URL = Regex("""https?://[^\s'"]*[?&#]token=[A-Za-z0-9._~%-]+""")
         private val TOKEN_PARAM = Regex("""[?&#]token=([A-Za-z0-9._~%-]+)""")
         /**
