@@ -765,6 +765,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         } ?: return false
         attached.attach(existing)
         timeline.spawned()
+        // A re-attached engine survives the app process that launched it, but the phone/root bridges
+        // lived in that (now dead) process: their abstract sockets died with it. The engine's MCP
+        // client keeps respawning the relay, and the relay keeps reading the freshly-written
+        // bridge.json — so with only the cold-start prepareLaunch rebuilding the bridges, a re-attach
+        // left bridge.json pointing at a dead endpoint and the relay logged `phone bridge unreachable`
+        // in a loop until the engine stopped (the "swiped back and phone control / engine feel
+        // unreachable" symptom). Rebuild both bridges here, before the guest is considered ready, so
+        // prepareLaunch's normal path writes a fresh endpoint the still-running engine can reach.
+        // Errors never abort a re-attach: phone/root control degrade to off, the engine stays attached.
+        runCatching {
+            PhoneControl.get(app).prepareLaunch(installer.rootfs, safe = false) { log(it, "system") }
+            RootController.get(app).prepareLaunch(installer.rootfs, safe = false) { log(it, "system") }
+        }
         return true
     }
 
