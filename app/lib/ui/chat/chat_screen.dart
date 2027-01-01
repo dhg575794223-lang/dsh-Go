@@ -89,9 +89,8 @@ import '../plugins/native/native_before_send_guard.dart';
 import '../plugins/native/native_composer_bar.dart';
 import '../plugins/native/native_dock_slot.dart';
 import '../plugins/native/native_empty_starters.dart';
-import '../../plugins/native/native_model.dart' show NativeSurface;
 import '../plugins/native/native_taps.dart'
-    show NativeAttachmentComposerHost, NativeBackendComposerHost, NativeComposerScope, runNativeAction, runNativeTap;
+    show NativeAttachmentComposerHost, NativeBackendComposerHost, NativeComposerScope, runNativeAction, stopLiveScreenForLink;
 import '../plugins/seats/plugin_overlay_layer.dart';
 import '../remote/host_status.dart';
 import '../safe_mode/engine_failure_card.dart';
@@ -1848,20 +1847,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       container.read(liveScreenCallOwnerProvider.notifier).clear(token);
       container.read(liveScreenCallLinkedProvider.notifier).set(false);
     }
-    if (!owned || !mounted) return;
-    try {
-      await runNativeTap(
-        context,
-        ref,
-        package: 'local-live-screen',
-        surface: NativeSurface.composerActions,
-        id: 'live-stop',
-        scope: DshGoScope(sessionId: ref.read(currentSessionProvider)),
-        userGesture: false,
-      );
-    } catch (_) {
-      // The screen daemon also stops itself after idling.
-    }
+    if (!owned) return;
+    await stopLiveScreenForLink(container);
   }
 
   /// The stop key; what waits in the inbox goes right away (see

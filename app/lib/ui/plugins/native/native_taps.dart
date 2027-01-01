@@ -245,6 +245,78 @@ bool _isLiveScreenStop(String package, NativeSurface surface, String id, String?
     ((surface == NativeSurface.composerActions && id == 'live-stop') ||
         (surface == NativeSurface.panel && id == 'live' && action == 'stop'));
 
+/// Stops the local live-screen capture through the plugin's panel action.
+/// Needs no widget context, so it also works after the chat page is gone.
+Future<void> stopLiveScreenForLink(ProviderContainer container) async {
+  try {
+    if (container.read(nativeContributionsProvider).plugin(_liveScreenPlugin) == null) return;
+    final bridge = container.read(nativeBridgeProvider);
+    if (bridge == null) return;
+    await bridge.invoke(
+      DshGoInvocation(
+        pkg: _liveScreenPlugin,
+        id: 'live',
+        surface: 'panel',
+        action: 'stop',
+        scope: DshGoScope.none,
+        locale: container.read(nativeLocaleProvider),
+        userGesture: false,
+      ),
+    );
+  } catch (_) {
+    // The daemon also stops itself when idle.
+  }
+}
+
+/// A live-screen start with no matching mounted chat page (a panel for another
+/// session, or a page outside chat): start the call for that exact session.
+void _startFallbackLinkedCall(
+  BuildContext context,
+  ProviderContainer container,
+  int token,
+  String? session,
+) {
+  if (container.read(liveScreenCallClaimProvider) != token) return;
+  container.read(liveScreenCallClaimProvider.notifier).release(token);
+  if (container.read(liveScreenCallLinkedProvider) || container.read(voiceCallOpenProvider)) return;
+  final listed = session == null ? null : container.read(chatProvider(session)).title;
+  final title = listed != null && listed.trim().isNotEmpty ? listed.trim() : appL10n.commonNewChat;
+  container.read(liveScreenCallOwnerProvider.notifier).set(token);
+  container.read(liveScreenCallLinkedProvider.notifier).set(true);
+  var pinned = session;
+  final Future<void> call;
+  try {
+    call = openChatCall(
+      context,
+      title: title,
+      session: () async {
+        if (pinned != null) return pinned;
+        try {
+          final created = await container.read(sessionsProvider.notifier).create();
+          pinned = created;
+          container.read(currentSessionProvider.notifier).select(created);
+          return created;
+        } catch (_) {
+          return null;
+        }
+      },
+    );
+  } catch (_) {
+    container.read(liveScreenCallOwnerProvider.notifier).clear(token);
+    container.read(liveScreenCallLinkedProvider.notifier).set(false);
+    return;
+  }
+  unawaited(
+    call.catchError((Object _) {}).whenComplete(() async {
+      final owned = container.read(liveScreenCallOwnerProvider) == token;
+      if (!owned) return;
+      container.read(liveScreenCallOwnerProvider.notifier).clear(token);
+      container.read(liveScreenCallLinkedProvider.notifier).set(false);
+      await stopLiveScreenForLink(container);
+    }),
+  );
+}
+
 /// Starting live screen opens a voice call for the same conversation when the
 /// setting is on; ending that call (or tapping stop screen) stops both.
 Future<void> _maybeLinkLiveScreenVoiceCall(
@@ -291,20 +363,19 @@ Future<void> _maybeLinkLiveScreenVoiceCall(
     return;
   }
   final starters = container.read(liveScreenCallStarterProvider);
-  if (starters.isEmpty) {
-    release();
-    return;
-  }
   final session = scope.sessionId;
   var candidates = starters;
   if (session != null) {
     candidates = [for (final starter in starters) if (starter.sessionId() == session) starter];
-    if (candidates.isEmpty) {
-      release();
-      return;
-    }
+  } else {
+    final fresh = [for (final starter in starters) if (starter.sessionId() == null) starter];
+    if (fresh.isNotEmpty) candidates = fresh;
   }
-  unawaited(candidates.last.start(token));
+  if (candidates.isNotEmpty) {
+    unawaited(candidates.last.start(token));
+    return;
+  }
+  _startFallbackLinkedCall(context, container, token, session);
 }
 
 /// A tap on [action] (a capsule, menu item, or v1.5 action). [message] / [diff]
