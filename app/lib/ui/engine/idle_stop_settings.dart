@@ -119,10 +119,10 @@ class _EngineIdleStopDialogState extends State<_EngineIdleStopDialog> {
             controller: _controller,
             autofocus: true,
             keyboardType: TextInputType.number,
-            inputFormatters: [
-              FilteringTextInputFormatter.digitsOnly,
-              LengthLimitingTextInputFormatter(5),
-            ],
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            onChanged: (_) {
+              if (_error != null) setState(() => _error = null);
+            },
             decoration: InputDecoration(
               suffixText: l10n.engineFieldSecondsUnit,
               errorText: _error,

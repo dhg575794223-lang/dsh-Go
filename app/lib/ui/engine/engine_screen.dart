@@ -160,7 +160,7 @@ class EngineScreen extends ConsumerWidget {
                   value: settings.autoStartLocal,
                   onChanged: (v) => unawaited(ref.read(settingsProvider.notifier).setAutoStartLocal(v)),
                 ),
-                const EngineIdleStopSettings(),
+                if (ref.watch(operatingSystemProvider) == 'android') const EngineIdleStopSettings(),
                 if (guest) const SafeModeAutoSwitch(icon: null),
                 // iOS has no rescue profile of its own (SafeModeSettingsTiles is Android's and HarmonyOS's).
                 if (guest || ref.watch(operatingSystemProvider) == 'ohos')

@@ -1602,23 +1602,23 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 appVisible = protection.isAppVisible,
             )
         }
-        main.removeCallbacks(idleStopTick)
         if (!idle) {
+            main.removeCallbacks(idleStopTick)
             idleSince = null
             return
         }
         val graceMs = idleStopAfterSeconds * 1000L
         if (graceMs <= 0L) {
+            main.removeCallbacks(idleStopTick)
             idleSince = null
             return
         }
-        if (idleSince == null) {
-            val now = SystemClock.elapsedRealtime()
-            idleSince = now
-            main.postDelayed(idleStopTick, graceMs)
-        }
-        // When already counting down, the pending tick keeps running; a change that is still
-        // idle must not reset the countdown.
+        val now = SystemClock.elapsedRealtime()
+        val since = idleSince ?: now.also { idleSince = it }
+        // Re-arm with the remaining time: a repeated still-idle signal must not reset the
+        // countdown, and must not leave an already-armed timer removed without a replacement.
+        main.removeCallbacks(idleStopTick)
+        main.postDelayed(idleStopTick, (graceMs - (now - since)).coerceAtLeast(0L))
     }
 
     private fun onIdleStopTick() {
