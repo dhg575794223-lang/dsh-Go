@@ -59,6 +59,31 @@ import 'call/call_transcript.dart';
 import 'call/call_visuals.dart';
 import 'speech_ui.dart';
 
+/// A chat screen lends its normal call start (session creation, pending new-chat
+/// choices, dictation release) so the live-screen link follows the same path.
+typedef LiveScreenCallStart = Future<void> Function();
+
+final liveScreenCallStarterProvider =
+    NotifierProvider<LiveScreenCallStarter, List<({Object owner, LiveScreenCallStart start})>>(
+      LiveScreenCallStarter.new,
+    );
+
+class LiveScreenCallStarter extends Notifier<List<({Object owner, LiveScreenCallStart start})>> {
+  @override
+  List<({Object owner, LiveScreenCallStart start})> build() => const [];
+
+  Object register(LiveScreenCallStart start) {
+    final owner = Object();
+    state = [...state, (owner: owner, start: start)];
+    return owner;
+  }
+
+  void unregister(Object owner) => state = [
+    for (final starter in state)
+      if (!identical(starter.owner, owner)) starter,
+  ];
+}
+
 /// A call page is open (any caller). The live-screen link uses this to avoid
 /// stacking a second call over one the person opened themselves.
 final voiceCallOpenProvider = NotifierProvider<VoiceCallOpen, bool>(VoiceCallOpen.new);

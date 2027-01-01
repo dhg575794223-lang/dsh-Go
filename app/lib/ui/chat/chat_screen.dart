@@ -89,8 +89,9 @@ import '../plugins/native/native_before_send_guard.dart';
 import '../plugins/native/native_composer_bar.dart';
 import '../plugins/native/native_dock_slot.dart';
 import '../plugins/native/native_empty_starters.dart';
+import '../plugins/native/native_model.dart' show NativeSurface;
 import '../plugins/native/native_taps.dart'
-    show NativeAttachmentComposerHost, NativeBackendComposerHost, NativeComposerScope, runNativeAction;
+    show NativeAttachmentComposerHost, NativeBackendComposerHost, NativeComposerScope, runNativeAction, runNativeTap;
 import '../plugins/seats/plugin_overlay_layer.dart';
 import '../remote/host_status.dart';
 import '../safe_mode/engine_failure_card.dart';
@@ -436,10 +437,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   /// 没有会话时的错误(建会话失败),会话内的错误走 ChatState.error。
   ChatError? _localError;
 
+  LiveScreenCallStarter? _liveScreenCallStarter;
+  Object? _liveScreenCallOwner;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _liveScreenCallStarter = ref.read(liveScreenCallStarterProvider.notifier);
+    _liveScreenCallOwner = _liveScreenCallStarter!.register(_startLinkedCall);
     _scheduleInteraction();
     ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
     _voice = chatVoiceInput(ref, _input, () => mounted);
@@ -602,6 +608,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   @override
   void dispose() {
+    final starter = _liveScreenCallStarter;
+    final owner = _liveScreenCallOwner;
+    if (starter != null && owner != null) starter.unregister(owner);
     _toTop?.dispose();
     _dropPreparedPhoneSkill();
     WidgetsBinding.instance.removeObserver(this);
@@ -1754,7 +1763,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   /// 「语音通话」 with this conversation (a new chat gets its conversation
   /// with the first thing said); [ownsDraft]: still the conversation it was asked from.
-  Future<void> _startCall(bool Function() ownsDraft) async {
+  Future<void> _startCall(bool Function() ownsDraft, {void Function(Future<void> call)? onStart}) async {
     final host = ref.read(activeHostProvider);
     // Dictation gives the microphone back first (what it heard so far goes, as on a draft switch).
     await _voice.cancel();
@@ -1764,30 +1773,72 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final title = listed != null && listed.trim().isNotEmpty ? chatTitleShown(listed.trim()) : appL10n.commonNewChat;
     // The call stays with the conversation it began in, whatever is opened meanwhile.
     var pinned = sessionId;
-    unawaited(
-      openChatCall(
-        context,
-        title: title,
-        session: () async {
-          // Another host now: its conversation of the same id is not this call's.
-          if (!mounted || ref.read(activeHostProvider) != host) return null;
-          final id = pinned;
-          if (id == null) {
-            // Begun on the new-chat screen: another conversation opened since is not this call's.
-            if (ref.read(currentSessionProvider) != null) return null;
-            String? created;
-            final made = await _ensureSession(isCurrent: () => mounted, onCreated: (id) => created = id);
-            // Made but its picks failed to apply: still this call's, the next line retries them.
-            pinned = made ?? created;
-            return made;
-          }
-          // Picks it still owes (a failed apply on the new-chat screen) are settled before it is spoken to.
-          final owed = ref.read(owedSetupsProvider.notifier).of(host, id);
-          if (owed != null && !await _applyOwedSetup(host, id, owed, () => mounted)) return null;
-          return id;
-        },
-      ),
+    final call = openChatCall(
+      context,
+      title: title,
+      session: () async {
+        // Another host now: its conversation of the same id is not this call's.
+        if (!mounted || ref.read(activeHostProvider) != host) return null;
+        final id = pinned;
+        if (id == null) {
+          // Begun on the new-chat screen: another conversation opened since is not this call's.
+          if (ref.read(currentSessionProvider) != null) return null;
+          String? created;
+          final made = await _ensureSession(isCurrent: () => mounted, onCreated: (id) => created = id);
+          // Made but its picks failed to apply: still this call's, the next line retries them.
+          pinned = made ?? created;
+          return made;
+        }
+        // Picks it still owes (a failed apply on the new-chat screen) are settled before it is spoken to.
+        final owed = ref.read(owedSetupsProvider.notifier).of(host, id);
+        if (owed != null && !await _applyOwedSetup(host, id, owed, () => mounted)) return null;
+        return id;
+      },
     );
+    if (onStart != null) {
+      onStart(call);
+    } else {
+      unawaited(call);
+    }
+  }
+
+  /// Starts a call for the live-screen link, through the same flow as the
+  /// header's 语音通话 key (session creation, pending choices, dictation release).
+  Future<void> _startLinkedCall() async {
+    final scope = _draftScope;
+    var opened = false;
+    await _startCall(
+      () => mounted && identical(_draftScope, scope),
+      onStart: (call) {
+        opened = true;
+        unawaited(call.whenComplete(_afterLinkedCall));
+      },
+    );
+    if (!opened) {
+      ref.read(liveScreenCallLinkedProvider.notifier).set(false);
+    }
+  }
+
+  /// The linked call closed: stop screen sharing too, unless the person already
+  /// stopped the screen (the stop hook cleared the link before ending the call).
+  Future<void> _afterLinkedCall() async {
+    if (!mounted) return;
+    final linked = ref.read(liveScreenCallLinkedProvider);
+    ref.read(liveScreenCallLinkedProvider.notifier).set(false);
+    if (!linked) return;
+    try {
+      await runNativeTap(
+        context,
+        ref,
+        package: 'local-live-screen',
+        surface: NativeSurface.composerActions,
+        id: 'live-stop',
+        scope: DshGoScope(sessionId: ref.read(currentSessionProvider)),
+        userGesture: false,
+      );
+    } catch (_) {
+      // The screen daemon also stops itself after idling.
+    }
   }
 
   /// The stop key; what waits in the inbox goes right away (see

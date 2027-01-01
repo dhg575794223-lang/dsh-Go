@@ -247,7 +247,7 @@ bool _isLiveScreenStop(String package, NativeSurface surface, String id, String?
 
 /// Starting live screen opens a voice call for the same conversation when the
 /// setting is on; ending that call (or tapping stop screen) stops both.
-void _maybeLinkLiveScreenVoiceCall(
+Future<void> _maybeLinkLiveScreenVoiceCall(
   BuildContext context,
   WidgetRef ref, {
   required String package,
@@ -256,7 +256,7 @@ void _maybeLinkLiveScreenVoiceCall(
   required String? action,
   required DshGoScope scope,
   required NativeComposerHost? composer,
-}) {
+}) async {
   final start = _isLiveScreenStart(package, surface, id, action);
   final stop = _isLiveScreenStop(package, surface, id, action);
   if (!start && !stop) return;
@@ -267,48 +267,15 @@ void _maybeLinkLiveScreenVoiceCall(
     }
     return;
   }
-  if (!ref.read(callSettingsProvider).liveScreenCall) return;
-  if (ref.read(voiceCallOpenProvider)) return;
   final container = ProviderScope.containerOf(context, listen: false);
-  final session = scope.sessionId ?? composer?.sessionId ?? container.read(currentSessionProvider);
-  final listed = session == null ? null : container.read(chatProvider(session)).title;
-  final title = listed != null && listed.trim().isNotEmpty ? listed.trim() : appL10n.commonNewChat;
-  var pinned = session;
+  final settings = await container.read(callSettingsProvider.notifier).ready();
+  if (!context.mounted || !ref.context.mounted) return;
+  if (!settings.liveScreenCall) return;
+  if (container.read(voiceCallOpenProvider)) return;
+  final starters = container.read(liveScreenCallStarterProvider);
+  if (starters.isEmpty) return;
   container.read(liveScreenCallLinkedProvider.notifier).set(true);
-  unawaited(
-    openChatCall(
-      context,
-      title: title,
-      session: () async {
-        if (pinned != null) return pinned;
-        if (container.read(currentSessionProvider) != null) return null;
-        try {
-          final created = await container.read(sessionsProvider.notifier).create();
-          pinned = created;
-          container.read(currentSessionProvider.notifier).select(created);
-          return created;
-        } catch (_) {
-          return null;
-        }
-      },
-    ).whenComplete(() {
-      final linked = container.read(liveScreenCallLinkedProvider);
-      container.read(liveScreenCallLinkedProvider.notifier).set(false);
-      if (linked && context.mounted) {
-        unawaited(
-          runNativeTap(
-            context,
-            ref,
-            package: _liveScreenPlugin,
-            surface: NativeSurface.composerActions,
-            id: 'live-stop',
-            scope: scope,
-            userGesture: false,
-          ).then<void>((_) {}),
-        );
-      }
-    }),
-  );
+  unawaited(starters.last.start());
 }
 
 /// A tap on [action] (a capsule, menu item, or v1.5 action). [message] / [diff]
@@ -467,15 +434,17 @@ Future<bool> runNativeTap(
   final owner = Object();
 
   if (userGesture && nativeTapIsFresh(tappedAt, clock())) {
-    _maybeLinkLiveScreenVoiceCall(
-      context,
-      ref,
-      package: package,
-      surface: surface,
-      id: id,
-      action: action,
-      scope: scope,
-      composer: composer,
+    unawaited(
+      _maybeLinkLiveScreenVoiceCall(
+        context,
+        ref,
+        package: package,
+        surface: surface,
+        id: id,
+        action: action,
+        scope: scope,
+        composer: composer,
+      ),
     );
   }
 
