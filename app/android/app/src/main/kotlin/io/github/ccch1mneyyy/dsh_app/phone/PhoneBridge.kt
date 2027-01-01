@@ -36,8 +36,10 @@ import kotlin.concurrent.thread
  * peer uid is checked through /proc/net/tcp when readable. Any app can reach loopback, so this
  * is weaker and used only on devices where the abstract socket turns out unreachable.
  *
- * Same-uid code (anything in the rootfs) gets past both checks by design: the real gate is the
- * person's tap on the confirmation.
+ * Rootfs code (the relay inside the engine) gets past the uid fence by design: under the root
+ * runtime that code is a real uid-0 process, so [isEnginePeer] admits uid 0 alongside this app's
+ * own uid (under the old PRoot runtime it shared the app uid). The real gate is the per-launch
+ * random token plus the person's tap on the confirmation.
  */
 class PhoneBridge(
     private val server: McpServer,
@@ -144,6 +146,22 @@ class PhoneBridge(
 
     private fun current(token: String): Boolean = running && endpoint?.token == token
 
+    /**
+     * Uid fence for bridge peers: this app's uid, or root (0).
+     *
+     * The relay runs inside the engine's rootfs. Under the old PRoot runtime it shared the app's
+     * uid (PRoot faked uid 0 via ptrace, so SO_PEERCRED saw the real app uid). Under the root
+     * runtime the engine — and thus the relay — is a real uid-0 process, so its peer credential is
+     * 0 and the old `uid != myUid` check rejected every engine connection: the relay could never
+     * reach the bridge (`refused a connection from uid 0` → `phone bridge unreachable` in a loop),
+     * which silently broke phone control and spammed the log. Admitting uid 0 restores the intended
+     * "rootfs code gets past" contract. It is not an escalation: the real gate remains the per-launch
+     * random token verified in [serve]/[helloOk] plus the random abstract socket name; any root
+     * process could already do everything phone control does, so the fence only rejects unrelated
+     * third-party app uids.
+     */
+    private fun isEnginePeer(uid: Int): Boolean = enginePeerAllowed(uid, Process.myUid())
+
     private fun acceptLocal(s: LocalServerSocket, token: String) {
         while (current(token)) {
             val sock: LocalSocket = try {
@@ -161,7 +179,7 @@ class PhoneBridge(
             } catch (_: Exception) {
                 -1
             }
-            if (uid != Process.myUid()) {
+            if (!isEnginePeer(uid)) {
                 log("[dsh-app] phone bridge: refused a connection from uid $uid")
                 runCatching { sock.close() }
                 continue
@@ -183,7 +201,10 @@ class PhoneBridge(
                 return
             }
             val uid = loopbackPeerUid(sock.port, s.localPort)
-            if (uid != null && uid != Process.myUid()) {
+            // uid == null: /proc/net/tcp was unreadable for this peer (common on modern Android for
+            // another uid's socket) — fall through to the token gate, same as before. A readable
+            // unrelated uid is still refused; the engine (uid 0) and this app's uid are admitted.
+            if (uid != null && !isEnginePeer(uid)) {
                 log("[dsh-app] phone bridge: refused a tcp connection from uid $uid")
                 runCatching { sock.close() }
                 continue
@@ -280,6 +301,13 @@ class PhoneBridge(
             random.nextBytes(b)
             return b.joinToString("") { "%02x".format(it) }
         }
+
+        /**
+         * Pure uid fence decision, unit-tested off-device: a peer is allowed iff it is this app's
+         * own [myUid] or root (0, the root-runtime engine/relay). Any other uid is refused. Kept
+         * separate from [PhoneBridge] so the rule has no Android dependency and stays in one place.
+         */
+        fun enginePeerAllowed(uid: Int, myUid: Int): Boolean = uid == myUid || uid == 0
 
         /** `{"dshPhone":1,"token":"…"}` with this launch's token (constant-time compare). */
         fun helloOk(line: String, token: String): Boolean {
